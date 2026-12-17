@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>T3 Gemini Bridge</title>
+    <style>
+      :root { color-scheme: dark; }
+      * { box-sizing: border-box; }
+      body {
+        width: 420px;
+        margin: 0;
+        padding: 14px;
+        background: #0f172a;
+        color: #e2e8f0;
+        font: 13px/1.5 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+      }
+      h1 { margin: 0 0 8px; font-size: 16px; }
+      h2 { margin: 14px 0 6px; font-size: 13px; color: #94a3b8; font-weight: 600; }
+      .row { display: flex; align-items: center; gap: 8px; }
+      .grow { flex: 1; min-width: 0; }
+      .status {
+        display: flex; align-items: center; gap: 8px;
+        padding: 8px 10px; margin-bottom: 4px; border-radius: 8px; background: #1e293b;
+      }
+      .dot { width: 10px; height: 10px; border-radius: 50%; background: #64748b; flex: none; }
+      .dot.connected { background: #22c55e; box-shadow: 0 0 8px #22c55e; }
+      .dot.connecting, .dot.reconnecting { background: #f59e0b; }
+      .dot.disconnected { background: #ef4444; }
+      label { display: block; margin-bottom: 6px; }
+      label span { display: block; margin-bottom: 2px; color: #94a3b8; font-size: 12px; }
+      input[type="text"], input[type="password"], input[type="number"] {
+        width: 100%; padding: 6px 8px; border-radius: 6px; border: 1px solid #334155;
+        background: #0b1222; color: #e2e8f0; font: inherit;
+      }
+      button {
+        padding: 6px 10px; border-radius: 6px; border: 1px solid #334155;
+        background: #1e293b; color: #e2e8f0; font: inherit; cursor: pointer;
+      }
+      button:hover { background: #334155; }
+      button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+      button.primary:hover { background: #1d4ed8; }
+      button.danger { border-color: #7f1d1d; color: #fca5a5; }
+      button:disabled { opacity: .5; cursor: not-allowed; }
+      .muted { color: #94a3b8; font-size: 12px; }
+      .bound { padding: 6px 8px; border-radius: 6px; background: #0b1222; border: 1px solid #1e293b; word-break: break-all; }
+      .mode-group { display: flex; gap: 8px; }
+      .mode-group label {
+        flex: 1; margin: 0; padding: 7px 8px; border-radius: 6px; border: 1px solid #334155;
+        background: #0b1222; cursor: pointer; display: flex; align-items: center; gap: 6px;
+      }
+      .mode-group input { margin: 0; }
+      .warning { margin-top: 6px; padding: 6px 8px; border-radius: 6px; background: #3b1d1d; color: #fca5a5; font-size: 12px; }
+      .events { max-height: 190px; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+      .event {
+        padding: 7px 8px; border-radius: 6px; background: #0b1222; border: 1px solid #1e293b; cursor: pointer;
+      }
+      .event:hover { border-color: #2563eb; }
+      .event .meta { color: #94a3b8; font-size: 11px; display: flex; gap: 6px; flex-wrap: wrap; }
+      .event .title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .event .summary { color: #cbd5e1; font-size: 12px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+      .counts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+      .count-chip { padding: 2px 6px; border-radius: 999px; background: #0b1222; border: 1px solid #334155; font-size: 11px; color: #cbd5e1; }
+      .msg { min-height: 18px; margin-top: 8px; color: #93c5fd; font-size: 12px; }
+      .msg.error { color: #fca5a5; }
+      .pending-list { max-height: 170px; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+      .pending-item {
+        padding: 7px 8px; border-radius: 6px; background: #0b1222; border: 1px solid #1e293b;
+      }
+      .pending-item .meta { color: #94a3b8; font-size: 11px; display: flex; gap: 6px; flex-wrap: wrap; }
+      .pending-item .title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .pending-item .actions { display: flex; gap: 6px; margin-top: 6px; }
+      .pending-item .actions button { padding: 3px 8px; font-size: 12px; }
+      .guard-group { display: grid; gap: 4px; }
+      .guard-group label {
+        display: flex; align-items: center; gap: 8px; margin: 0; color: #e2e8f0; cursor: pointer;
+      }
+      .guard-group input { margin: 0; }
+      hr { border: 0; border-top: 1px solid #1e293b; margin: 12px 0; }
+    </style>
+  </head>
+  <body>
+    <h1>T3 Gemini Bridge</h1>
+    <div class="status">
+      <span id="statusDot" class="dot"></span>
+      <span id="statusText" class="grow">正在读取状态…</span>
+      <button id="btnTest" class="primary" type="button">发送测试事件</button>
+    </div>
+    <div id="message" class="msg"></div>
+
+    <h2>本机 SSE 服务</h2>
+    <label>
+      <span>服务地址</span>
+      <input id="serverUrl" type="text" placeholder="http://127.0.0.1:18080" />
+    </label>
+    <label>
+      <span>localEventToken</span>
+      <div class="row">
+        <input id="localEventToken" class="grow" type="password" placeholder="从 data/config.json 查看" autocomplete="off" />
+        <button id="btnToggleToken" type="button">显示</button>
+      </div>
+    </label>
+    <div class="muted">修改后自动保存并重连，仅访问回环地址。</div>
+
+    <h2>绑定工作标签页与会话路由</h2>
+    <div id="boundInfo" class="bound">尚未绑定</div>
+    <div id="deliveryInfo" class="muted" style="margin-top: 6px">尚未投递过事件</div>
+    <div id="queueInfo" class="muted" style="margin-top: 2px"></div>
+    <div id="patrolStatus" class="muted" style="margin-top: 4px; color:#fcd34d">巡检状态：暂无</div>
+    <div class="row" style="margin-top: 8px">
+      <button id="btnBind" class="primary" type="button">绑定当前 Gemini 标签页</button>
+      <button id="btnUnbind" class="danger" type="button">解绑</button>
+    </div>
+
+    <h2>推送模式</h2>
+    <div class="mode-group">
+      <label><input type="radio" name="mode" value="semi" /> 半自动（推荐）</label>
+      <label><input type="radio" name="mode" value="full" /> 全自动</label>
+    </div>
+    <div id="modeHint" class="muted" style="margin-top: 6px"></div>
+    <div id="fullAutoWarning" class="warning" hidden>全自动模式会在填入后自动点击发送，请确保绑定的是正确的 Gemini 标签页。</div>
+
+    <h2>防循环保护</h2>
+    <div class="row">
+      <label class="grow" style="margin: 0">
+        <span>同一 threadId 自动发送上限（次）</span>
+        <input id="maxAutoPerThread" type="number" min="1" max="50" step="1" />
+      </label>
+      <button id="btnResetCounts" type="button" style="margin-top: 18px">重置计数</button>
+    </div>
+    <div id="counts" class="counts"></div>
+
+    <h2>步数/工具上限自动续跑</h2>
+    <label class="row" style="align-items:center; gap:8px; margin-bottom:6px">
+      <input id="autoContinueEnabled" type="checkbox" />
+      <span style="display:inline; margin:0; color:#e2e8f0">命中工具/步数上限自动回复“继续”</span>
+    </label>
+    <div class="row">
+      <label class="grow" style="margin:0">
+        <span>连续自动续跑上限（次，1~20）</span>
+        <input id="autoContinueMaxStreak" type="number" min="1" max="20" step="1" />
+      </label>
+      <button id="btnResetAutoContinue" type="button" style="margin-top:18px">重置续跑计数</button>
+    </div>
+    <div class="muted" style="margin-top:6px">当前连续自动续跑：<span id="autoContinueStreak">0</span> / <span id="autoContinueMaxDisplay">5</span></div>
+    <div id="autoContinueDiag" class="muted" style="margin-top:2px">最近检测：暂无</div>
+    <div id="autoContinueLast" class="muted" style="margin-top:2px"></div>
+
+    <h2>发送前自动挂载工具</h2>
+    <label class="row" style="align-items:center; gap:8px; margin-bottom:6px">
+      <input id="autoMentionEnabled" type="checkbox" />
+      <span style="display:inline; margin:0; color:#e2e8f0">发送前自动 @ 挂载工具</span>
+    </label>
+    <label class="row" style="align-items:center; gap:8px; margin-bottom:6px">
+      <input id="autoAppendChatAnchor" type="checkbox" />
+      <span style="display:inline; margin:0; color:#e2e8f0">发送给 Local MCP 时自动附带 [cb:&lt;会话ID&gt;] 锚点（防并发串台）</span>
+    </label>
+    <label>
+      <span>工具名称（@ 联想匹配词）</span>
+      <input id="autoMentionToolName" type="text" placeholder="Local Windows Dev Mcp" />
+    </label>
+    <div class="muted" style="margin-top:4px">发送前直接以「@工具名 」纯文本前缀拼接正文，不再弹出联想菜单，秒级填入并发送。</div>
+
+    <h2>忙碌阻塞策略</h2>
+    <div class="guard-group">
+      <label><input id="blockOnEditing" type="checkbox" /> 编辑阻塞（输入框有焦点或有未发送草稿）</label>
+      <label><input id="blockOnGenerating" type="checkbox" /> 流式回复阻塞（正在生成回复时等待）</label>
+      <label><input id="blockOnRecentActivity" type="checkbox" /> 键鼠空闲保护（最近按键/点击/滚轮后等待 20 秒）</label>
+    </div>
+    <div id="guardTimingInfo" class="muted" style="margin-top:6px">巡检间隔 10s · 自动切页倒计时 5s · 取消/打断冷却 120s</div>
+
+    <h2>待回调队列</h2>
+    <div id="pendingCallbacks" class="pending-list"><div class="muted">暂无待回调</div></div>
+
+    <hr />
+    <h2 style="margin-top: 0">最近 T3 事件（点击手动填入绑定页）</h2>
+    <div id="events" class="events"><div class="muted">暂无事件</div></div>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

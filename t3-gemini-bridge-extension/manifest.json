@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "T3 Gemini Bridge",
+  "version": "1.0.4",
+  "description": "Local SSE bridge that pushes T3 Code status events into a bound gemini.google.com tab.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage",
+    "tabs",
+    "offscreen",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "https://gemini.google.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "T3 Gemini Bridge",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["route-queue-core.js", "pending-consumption-core.js", "auto-continue-rules.js", "mention-prefix.js", "content-observer.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

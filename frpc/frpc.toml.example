@@ -1,0 +1,40 @@
+# ============================================================================
+# frpc 内网穿透配置模板 (frpc.toml.example)
+# ============================================================================
+# 说明：
+# 1. 本仓库已通过 .gitignore 忽略实际的 `frpc/frpc.toml`，不会提交你的服务器 IP 与 Token。
+# 2. 使用前请复制为同目录下的 `frpc/frpc.toml`：
+#      Copy-Item .\frpc\frpc.toml.example .\frpc\frpc.toml
+# 3. `localPort` 必须与 local-dev-mcp 的监听端口一致（默认 18080）；
+#    `remotePort` 是公网 frps 服务器上暴露给 Nginx 反向代理的端口（可按需修改）。
+# ============================================================================
+
+# 公网 frps 服务器 IP 或域名
+serverAddr = "your-frps-server.example.com"
+# 公网 frps 监听端口（通常为 7000）
+serverPort = 7000
+
+# 与公网 frps 一致的认证方式与 Token
+auth.method = "token"
+auth.token = "CHANGE_ME_FRP_TOKEN"
+
+# 首次连接失败时不退出进程，持续后台重试
+loginFailExit = false
+
+# 隧道心跳与多路复用参数
+transport.heartbeatInterval = 30
+transport.heartbeatTimeout = 90
+transport.tcpMux = true
+
+# 日志路径（相对于 frpc 目录，或填绝对路径）；logs/ 目录已被 Git 忽略
+log.to = "logs/frpc.log"
+log.level = "info"
+log.maxDays = 7
+
+# 将公网服务器的 remotePort 隧道转发到本机 local-dev-mcp (127.0.0.1:18080)
+[[proxies]]
+name = "local-dev-mcp"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 18080
+remotePort = 18080

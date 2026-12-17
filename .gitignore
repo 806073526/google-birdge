@@ -1,0 +1,30 @@
+# Dependencies
+**/node_modules/
+
+# Logs & audit trails
+**/logs/
+*.log
+*.jsonl
+
+# Local configs with sensitive credentials or machine-specific defaults (copy from *.example templates)
+frpc/frpc.toml
+local-dev-mcp/data/config.json
+local-dev-mcp/src/config.js
+
+# Runtime state, OAuth tokens & rollback checkpoints
+local-dev-mcp/data/oauth-store.json
+local-dev-mcp/data/t3-events.json
+local-dev-mcp/data/t3-mcp-runs.json
+local-dev-mcp/data/t3-notifications.json
+local-dev-mcp/data/checkpoints/
+local-dev-mcp/data/*.tmp
+*.bak
+
+# Keep config templates tracked
+!frpc/frpc.toml.example
+!local-dev-mcp/data/config.example.json
+!local-dev-mcp/src/config.example.js
+
+# OS / Editor
+.DS_Store
+Thumbs.db

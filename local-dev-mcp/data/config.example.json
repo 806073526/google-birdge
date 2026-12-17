@@ -1,0 +1,60 @@
+{
+  "adminPassword": "",
+  "staticClientId": "",
+  "staticClientSecret": "",
+  "staticRedirectUris": [
+    "https://gemini.google.com/connector/oauth/callback",
+    "https://gemini.google.com/oauth/callback",
+    "https://gemini.google.com/callback",
+    "https://business.gemini.google/oauth/callback",
+    "https://oauth.pstmn.io/v1/callback",
+    "https://mcp.example.com/oauth/callback",
+    "http://127.0.0.1:8080/callback",
+    "http://localhost:8080/callback"
+  ],
+  "allowedRoots": [
+    "D:\\work\\your-project"
+  ],
+  "host": "127.0.0.1",
+  "port": 18080,
+  "publicUrl": "https://mcp.example.com",
+  "mcpPath": "/mcp",
+  "maxOutputBytes": 65536,
+  "commandTimeoutMs": 20000,
+  "maxCommandTimeoutMs": 60000,
+  "accessTokenTtlSeconds": 86400,
+  "refreshTokenTtlSeconds": 2592000,
+  "magpieHubUrl": "http://127.0.0.1:3425/mcp/magpie/hub",
+  "magpieAllowedPrefixes": [
+    "codegraph__",
+    "fastctx__",
+    "magpie-memory__",
+    "magpie-sessions__",
+    "dbhub-mysql__",
+    "magpie-image__",
+    "hz-autojs-device-mcp__",
+    "hz-autojs-project-mcp__",
+    "EvolTaskTools__"
+  ],
+  "magpieDbAllowWrite": false,
+  "magpieSkillsDir": "C:\\Users\\<username>\\.codex\\skills\\magpie-skills",
+  "t3ExePath": "C:\\Users\\<username>\\AppData\\Local\\Programs\\t3code\\T3 Code (Nightly).exe",
+  "t3EntryScript": "C:\\Users\\<username>\\AppData\\Local\\Programs\\t3code\\resources\\server.asar\\apps\\server\\dist\\bin.mjs",
+  "t3Home": "C:\\Users\\<username>\\.t3",
+  "t3NotifyTo": "recipient@example.com",
+  "t3PollIntervalMs": 60000,
+  "smtp": {
+    "fallbackPort": 587,
+    "secure": true,
+    "port": 465,
+    "password": "<your-smtp-auth-code>",
+    "fromName": "local-dev-mcp",
+    "host": "smtp.qq.com",
+    "from": "sender@example.com",
+    "fallbackSecure": false,
+    "user": "sender@example.com"
+  },
+  "localEventToken": "",
+  "t3EmailNotifyEnabled": false,
+  "t3ServerOrigin": "http://127.0.0.1:3773"
+}

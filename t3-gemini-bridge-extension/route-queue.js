@@ -1,0 +1,31 @@
+import './route-queue-core.js';
+
+const api = globalThis.T3BridgeRouteQueue;
+
+export const MAX_THREAD_ROUTES = api.MAX_THREAD_ROUTES;
+export const MAX_PENDING_CALLBACKS = api.MAX_PENDING_CALLBACKS;
+export const PATROL_INTERVAL_MS = api.PATROL_INTERVAL_MS;
+export const SWITCH_COUNTDOWN_MS = api.SWITCH_COUNTDOWN_MS;
+export const INTERRUPT_COOLDOWN_MS = api.INTERRUPT_COOLDOWN_MS;
+export const RECENT_ACTIVITY_IDLE_MS = api.RECENT_ACTIVITY_IDLE_MS;
+export const DEFAULT_BUSY_GUARD_SETTINGS = api.DEFAULT_BUSY_GUARD_SETTINGS;
+export const normalizeBusyGuardSettings = api.normalizeBusyGuardSettings;
+export const extractChatId = api.extractChatId;
+export const normalizeChatUrl = api.normalizeChatUrl;
+export const matchesTargetChat = api.matchesTargetChat;
+export const cleanTabTitle = api.cleanTabTitle;
+export const upsertThreadRoute = api.upsertThreadRoute;
+export const resolveTargetChat = api.resolveTargetChat;
+export const selectTargetGeminiTab = api.selectTargetGeminiTab;
+export const pendingDedupKey = api.pendingDedupKey;
+export const upsertPendingCallback = api.upsertPendingCallback;
+export const removePendingCallback = api.removePendingCallback;
+export const updatePendingCallback = api.updatePendingCallback;
+export const markPendingCooldown = api.markPendingCooldown;
+export const findNextReadyPending = api.findNextReadyPending;
+export const cooldownRemainingMs = api.cooldownRemainingMs;
+export const getBusyReasons = api.getBusyReasons;
+export const isIdleAllowed = api.isIdleAllowed;
+export const shouldShowPendingIndicator = api.shouldShowPendingIndicator;
+export const pendingStatus = api.pendingStatus;
+export const describePatrolStatus = api.describePatrolStatus;
