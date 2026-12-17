@@ -28,3 +28,6 @@ local-dev-mcp/data/*.tmp
 # OS / Editor
 .DS_Store
 Thumbs.db
+
+# Local agent instructions (machine-specific, never publish)
+AGENTS.md

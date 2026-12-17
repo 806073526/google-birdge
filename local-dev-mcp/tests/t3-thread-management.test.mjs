@@ -260,6 +260,28 @@ const server = http.createServer(async (req, res) => {
         });
         return;
       }
+      if (name === 't3_thread_send') {
+        const thread = state.threads[args.threadId];
+        if (!thread) {
+          json(res, 200, { jsonrpc: '2.0', id: body.id, error: { code: -32602, message: 'thread_not_found' } });
+          return;
+        }
+        const resultDelivery = args.mode === 'queue' ? 'queued' : args.mode === 'steer' ? 'steered' : args.mode === 'restart' ? 'restarted' : 'started';
+        json(res, 200, {
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            content: [{ type: 'text', text: JSON.stringify({
+              threadId: thread.threadId,
+              messageId: 'msg-send-1',
+              runId: 'run-send-1',
+              status: 'running',
+              delivery: resultDelivery
+            }) }]
+          }
+        });
+        return;
+      }
       if (name === 't3_thread_update') {
         assert.equal(args.action, 'rename');
         assert.equal(typeof args.title, 'string');
@@ -471,14 +493,82 @@ try {
   assertNoSecretLeak(textOf(failedDecision));
   state.failDecision = false;
 
-  // 7) No secret was written into the fake CLI log (only argument arrays);
+  // 7) t3_thread_send uses the official MCP tool and maps follow to the local T3 followUpBehavior.
+  const settingsPath = path.join(config.t3Home, 'userdata', 'client-settings.json');
+  fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+  fs.writeFileSync(settingsPath, JSON.stringify({ followUpBehavior: 'steer' }), 'utf8');
+
+  state.calls.length = 0;
+  const followSteer = await callTool('t3_thread_send', {
+    threadId: 'mcp:thread-1',
+    message: '请停止当前操作'
+  });
+  const followSteerText = textOf(followSteer);
+  assert.ok(!followSteer.isError, `follow send should succeed: ${followSteerText}`);
+  assert.equal(state.calls[0].name, 't3_thread_send');
+  assert.equal(state.calls[0].args.mode, 'auto');
+  assert.equal(state.calls[0].args.message, '请停止当前操作');
+  assert.match(followSteerText, /requestedDelivery: follow/);
+  assert.match(followSteerText, /mode: auto/);
+  assert.match(followSteerText, /resultDelivery: started/);
+  assert.match(followSteerText, /"runId": "run-send-1"/);
+  assertNoSecretLeak(followSteerText);
+
+  fs.writeFileSync(settingsPath, JSON.stringify({ followUpBehavior: 'queue' }), 'utf8');
+  state.calls.length = 0;
+  const followQueue = await callTool('t3_thread_send', {
+    threadId: 'mcp:thread-1',
+    message: '排队',
+    delivery: 'follow'
+  });
+  assert.ok(!followQueue.isError, `follow queue send should succeed: ${textOf(followQueue)}`);
+  assert.equal(state.calls[0].args.mode, 'queue');
+  assert.match(textOf(followQueue), /resultDelivery: queued/);
+
+  for (const [delivery, expectedMode, expectedResult] of [
+    ['queue', 'queue', 'queued'],
+    ['steer', 'steer', 'steered'],
+    ['restart', 'restart', 'restarted']
+  ]) {
+    state.calls.length = 0;
+    const sent = await callTool('t3_thread_send', {
+      threadId: 'mcp:thread-1',
+      message: `delivery-${delivery}`,
+      delivery
+    });
+    assert.ok(!sent.isError, `${delivery} send should succeed: ${textOf(sent)}`);
+    assert.equal(state.calls[0].name, 't3_thread_send');
+    assert.equal(state.calls[0].args.mode, expectedMode);
+    assert.equal(state.calls[0].args.message, `delivery-${delivery}`);
+    assert.match(textOf(sent), new RegExp(`requestedDelivery: ${delivery}`));
+    assert.match(textOf(sent), new RegExp(`mode: ${expectedMode}`));
+    assert.match(textOf(sent), new RegExp(`resultDelivery: ${expectedResult}`));
+    assertNoSecretLeak(textOf(sent));
+  }
+  assert.ok(!readCliCalls().some((args) => args[0] === 'thread' && args[1] === 'send'), 't3_thread_send must not invoke CLI thread send');
+
+  state.revokedOAuthTokens.length = 0;
+  state.revokedPairingLinks.length = 0;
+  state.calls.length = 0;
+  const missingSend = await callTool('t3_thread_send', {
+    threadId: 'mcp:missing',
+    message: 'should fail',
+    delivery: 'restart'
+  });
+  assert.ok(missingSend.isError, 'unknown thread send should fail');
+  assert.match(textOf(missingSend), /thread_not_found/i);
+  assert.deepEqual(state.revokedOAuthTokens, [fakeOAuthToken]);
+  assert.deepEqual(state.revokedPairingLinks, ['pair-1']);
+  assertNoSecretLeak(textOf(missingSend));
+
+  // 8) No secret was written into the fake CLI log (only argument arrays);
   // the production CLI stderr path never includes stdout.
   const cliLogText = fs.readFileSync(cliLog, 'utf8');
   assert.ok(!cliLogText.includes(fakeOAuthToken));
   assert.ok(!cliLogText.includes(fakePairingCode));
   assert.ok(!cliLogText.includes(fakeCliToken), 'the issued CLI token must not be logged');
 
-  // 8) Public tool registration exposes only rename/mark_done management tools,
+  // 9) Public tool registration exposes only rename/mark_done management tools,
   // with no delete/archive tools.
   const namesServer = new McpServer({ name: 'test2', version: '1.0.0' });
   registerDevTools(namesServer, config);
@@ -498,7 +588,7 @@ try {
   assert.deepEqual(renameSchema.required.sort(), ['threadId', 'title']);
   assert.deepEqual(doneSchema.required, ['threadId']);
 
-  console.log('t3 thread management tests passed: OAuth full-access register/authorize/decision/token, rename, settle, idempotency, cleanup on failure, no secret leaks, no delete/archive tools');
+  console.log('t3 thread management tests passed: OAuth full-access register/authorize/decision/token, rename, settle, send delivery modes, idempotency, cleanup on failure, no secret leaks, no delete/archive tools');
 } finally {
   await new Promise((resolve) => server.close(resolve));
   fs.rmSync(tempRoot, { recursive: true, force: true });

@@ -968,6 +968,9 @@ function registerT3WebTools(server, config) {
       inputSchema: {
         threadId: z.string().min(1).describe('T3 Code threadId from t3_handoff_start or t3_thread_list'),
         message: z.string().min(1).describe('Follow-up message for the T3 Code agent'),
+        delivery: z.enum(['follow', 'queue', 'steer', 'restart']).optional().describe(
+          'How to deliver this message (default: follow). "follow" reads local T3 client-settings.json followUpBehavior: steer maps to mode "auto" (start when idle, steer when running); queue maps to "queue". "queue" waits for the current run to finish before starting the next run. "steer" immediately guides the currently running turn (only valid while running; idle threads may return thread_not_sendable). "restart" immediately interrupts the current run and restarts with this message (use for urgent correction or stopping).'
+        ),
         sourceChatId: z.string().optional().describe('Optional originating Gemini conversation ID (e.g. 08894afcab724d23) to bind or update callback routing cleanly'),
         sourceUrl: z.string().optional().describe('Optional originating Gemini chat URL')
       },

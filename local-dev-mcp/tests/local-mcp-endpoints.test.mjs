@@ -36,6 +36,19 @@ async function listTools(register) {
 const publicTools = await listTools(registerDevTools);
 const localTools = await listTools(registerT3Tools);
 
+const schemaServer = new McpServer({ name: 'test-schema', version: '1.0.0' });
+registerDevTools(schemaServer, config);
+const schemaClient = new Client({ name: 'test-client-schema', version: '1.0.0' });
+const [schemaClientTransport, schemaServerTransport] = InMemoryTransport.createLinkedPair();
+await schemaServer.connect(schemaServerTransport);
+await schemaClient.connect(schemaClientTransport);
+const schemaTools = (await schemaClient.listTools()).tools;
+await schemaClient.close();
+await schemaServer.close();
+const sendTool = schemaTools.find((tool) => tool.name === 't3_thread_send');
+assert.deepEqual(sendTool?.inputSchema?.properties?.delivery?.enum, ['follow', 'queue', 'steer', 'restart'], 't3_thread_send 应暴露 delivery 枚举');
+assert.ok(!sendTool.inputSchema.required?.includes('delivery'), 'delivery 必须为可选参数');
+
 const expectedLocalT3 = ['t3_reply_web'];
 const cloudT3Tools = [
   't3_handoff_start',

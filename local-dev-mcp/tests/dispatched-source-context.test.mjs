@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import vm from 'node:vm';
 
 const src = fs.readFileSync(new URL('../src/server.js', import.meta.url), 'utf8');
@@ -148,6 +149,7 @@ async function runToolTests() {
   const t3Home = path.join(tempRoot, 't3home');
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(path.join(t3Home, 'userdata'), { recursive: true });
+  fs.writeFileSync(path.join(t3Home, 'userdata', 'client-settings.json'), JSON.stringify({ followUpBehavior: 'steer' }), 'utf8');
 
   const recordedCli = path.join(tempRoot, 'cli-invocations.jsonl');
   const fakeEntry = path.join(tempRoot, 'fake-t3.cjs');
@@ -156,6 +158,14 @@ async function runToolTests() {
     `const fs = require('node:fs');
 const args = process.argv.slice(2);
 let stdin = '';
+if (args[0] === 'auth' && args[1] === 'session' && args[2] === 'issue') {
+  process.stdout.write(JSON.stringify({ sessionId: 'dispatch-cli-session', token: 'dispatch-cli-token' }));
+  process.exit(0);
+}
+if (args[0] === 'auth' && args[1] === 'session' && args[2] === 'revoke') {
+  process.stdout.write('Revoked');
+  process.exit(0);
+}
 if (args[0] === 'thread' && (args[1] === 'start' || args[1] === 'send')) {
   stdin = fs.readFileSync(0, 'utf8');
   fs.appendFileSync(${JSON.stringify(recordedCli)}, JSON.stringify({ cmd: args[1], stdin }) + '\\n');
@@ -171,6 +181,108 @@ if (args[0] === 'thread' && args[1] === 'start') {
     'utf8'
   );
 
+  const recordedMcp = [];
+  const fakeCliToken = 'dispatch-cli-session-token';
+  const fakePairingCode = 'FULL-DISPATCHMOCK';
+  const fakeOAuthToken = 'dispatch-oauth-mock-token';
+  const fakeAuthorizationCode = 'dispatch-auth-code';
+  const readBody = (req) => new Promise((resolve) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+  });
+  const mockServer = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const rawBody = await readBody(req);
+    const sendJson = (status, payload, headers = {}) => {
+      res.writeHead(status, { 'content-type': 'application/json', ...headers });
+      res.end(JSON.stringify(payload));
+    };
+    if (url.pathname === '/api/auth/pairing-token' && req.method === 'POST') {
+      sendJson(200, { id: 'dispatch-pair', credential: fakePairingCode });
+      return;
+    }
+    if (url.pathname === '/api/auth/pairing-links/revoke' && req.method === 'POST') {
+      sendJson(200, { revoked: true });
+      return;
+    }
+    if (url.pathname === '/oauth/mcp/register' && req.method === 'POST') {
+      sendJson(201, {
+        client_id: 'dispatch-client',
+        redirect_uris: ['http://127.0.0.1/t3-code-local-mcp-oauth'],
+        grant_types: ['authorization_code'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none'
+      });
+      return;
+    }
+    if (url.pathname === '/oauth/mcp/authorize' && req.method === 'GET') {
+      const q = url.searchParams;
+      res.writeHead(302, { location: '/connect-agent?client_id=dispatch-client' });
+      res.end();
+      return;
+    }
+    if (url.pathname === '/oauth/mcp/decision' && req.method === 'POST') {
+      const auth = JSON.parse(rawBody).authorization;
+      sendJson(200, {
+        redirectTo: `http://127.0.0.1/t3-code-local-mcp-oauth?code=${fakeAuthorizationCode}&state=${encodeURIComponent(auth.state)}`
+      });
+      return;
+    }
+    if (url.pathname === '/oauth/mcp/token' && req.method === 'POST') {
+      sendJson(200, {
+        access_token: fakeOAuthToken,
+        token_type: 'Bearer',
+        expires_in: 3600,
+        scope: 'orchestration:read orchestration:operate settings:write source-control:write'
+      });
+      return;
+    }
+    if (url.pathname === '/oauth/mcp/revoke' && req.method === 'POST') {
+      res.writeHead(200);
+      res.end();
+      return;
+    }
+    if (url.pathname === '/mcp' && req.method === 'POST') {
+      const body = JSON.parse(rawBody);
+      if (body.method === 'initialize') {
+        sendJson(200, {
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { protocolVersion: '2025-06-18', capabilities: {}, serverInfo: { name: 'mock', version: '1' } }
+        }, { 'mcp-session-id': 'dispatch-session' });
+        return;
+      }
+      if (body.method === 'notifications/initialized') {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (body.method === 'tools/call') {
+        recordedMcp.push({ name: body.params?.name, args: body.params?.arguments || {} });
+        const name = body.params?.name;
+        const args = body.params?.arguments || {};
+        if (name === 't3_thread_send') {
+          sendJson(200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: JSON.stringify({
+            threadId: args.threadId, messageId: 'dispatch-msg', runId: 'run:thread:mcp%3Atest-thread-1:ordinal:2',
+            status: 'running', delivery: args.mode === 'queue' ? 'queued' : 'started'
+          }) }] } });
+          return;
+        }
+        if (name === 't3_thread_read') {
+          sendJson(200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: JSON.stringify({
+            thread: { threadId: args.threadId, title: '剥离测试', latestRunId: 'run:thread:mcp%3Atest-thread-1:ordinal:1' },
+            messages: []
+          }) }] } });
+          return;
+        }
+      }
+    }
+    sendJson(404, { error: 'not_found' });
+  });
+  await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+  const mockOrigin = `http://127.0.0.1:${mockServer.address().port}`;
+
   const testConfig = {
     allowedRoots: [tempRoot],
     maxOutputBytes: 65536,
@@ -179,6 +291,7 @@ if (args[0] === 'thread' && args[1] === 'start') {
     t3Home,
     t3ExePath: process.execPath,
     t3EntryScript: fakeEntry,
+    t3ServerOrigin: mockOrigin,
     t3McpRunsFile: path.join(dataDir, 't3-mcp-runs.json'),
     t3EmailNotifyEnabled: false,
     extractAndStripCallbackTag: ctx.extractAndStripCallbackTag,
@@ -201,6 +314,7 @@ if (args[0] === 'thread' && args[1] === 'start') {
   const sendTool = listed.tools.find((t) => t.name === 't3_thread_send');
   assert.ok(handoffTool.inputSchema.properties.sourceChatId, 't3_handoff_start schema 必须包含 sourceChatId');
   assert.ok(sendTool.inputSchema.properties.sourceChatId, 't3_thread_send schema 必须包含 sourceChatId');
+  assert.ok(sendTool.inputSchema.properties.delivery, 't3_thread_send schema 必须包含 delivery');
 
   // a) 传 message 末尾带 [cb:08894afcab724d23]：提取 sourceChatId 并从发给 T3 的正文剥离标签
   const resTag = await client.callTool({
@@ -224,6 +338,10 @@ if (args[0] === 'thread' && args[1] === 'start') {
       message: '继续执行一步'
     }
   });
+  assert.equal(recordedMcp.at(-1).name, 't3_thread_send');
+  assert.equal(recordedMcp.at(-1).args.threadId, 'mcp:test-thread-1');
+  assert.equal(recordedMcp.at(-1).args.message, '继续执行一步');
+  assert.equal(recordedMcp.at(-1).args.mode, 'auto');
   assert.equal(monitor.state.tracked['mcp:test-thread-1'].sourceChatId, ID_B, '续发无明确来源时不得覆盖原有归属');
 
   // c) t3_handoff_start 无显式 ID 且队列空：返回 ambiguousSource 提示且 tracked 中 sourceChatId 为 null
@@ -249,6 +367,7 @@ if (args[0] === 'thread' && args[1] === 'start') {
   await client.close();
   await server.close();
   attachT3NotificationMonitor(null);
+  await new Promise((resolve) => mockServer.close(resolve));
   fs.rmSync(tempRoot, { recursive: true, force: true });
 }
 

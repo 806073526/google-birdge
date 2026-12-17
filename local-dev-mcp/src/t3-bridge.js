@@ -61,6 +61,24 @@ const DEFAULT_T3_ENTRY = path.join(os.homedir(), 'AppData', 'Local', 'Programs',
 const DEFAULT_T3_HOME = path.join(os.homedir(), '.t3');
 const DEFAULT_T3_SERVER_ORIGIN = 'http://127.0.0.1:3773';
 
+export function resolveSendMode(delivery, config = {}) {
+  if (delivery === 'queue' || delivery === 'steer' || delivery === 'restart') {
+    return delivery;
+  }
+  const settingsPath = path.join(
+    config.t3Home || DEFAULT_T3_HOME,
+    'userdata',
+    'client-settings.json'
+  );
+  try {
+    const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    if (settings?.followUpBehavior === 'queue') return 'queue';
+  } catch {
+    // Missing or unreadable settings fall back to T3's auto behavior.
+  }
+  return 'auto';
+}
+
 function runT3Cli(args, config, { stdinText = null, timeoutMs = 30000 } = {}) {
   const exePath = config.t3ExePath || DEFAULT_T3_EXE;
   const entryPath = config.t3EntryScript || DEFAULT_T3_ENTRY;
@@ -241,21 +259,27 @@ export async function t3HandoffStart(
     .join('\n');
 }
 
-export async function t3ThreadSend({ threadId, message }, config) {
+export async function t3ThreadSend({ threadId, message, delivery = 'follow' }, config) {
   const safeId = validateThreadId(threadId);
-  const { stdout } = await runT3Cli(['thread', 'send', '--json', safeId, '-'], config, {
-    stdinText: message,
-    timeoutMs: 30000
-  });
-  let parsed;
-  try {
-    parsed = JSON.parse(stdout);
-  } catch {
-    return truncateOutput(stdout || `Sent follow-up message to thread ${safeId}.`, config.maxOutputBytes);
-  }
+  const mode = resolveSendMode(delivery, config);
+  const parsed = await withT3FullAccessMcpSession(
+    config,
+    { label: 'local-dev-mcp send thread' },
+    (callTool) => callTool('t3_thread_send', {
+      threadId: safeId,
+      message,
+      mode
+    })
+  );
   await registerDispatchedRun(config, safeId, message);
   return truncateOutput(
-    `Message sent to T3 Code thread ${safeId}:\n${JSON.stringify(parsed, null, 2)}`,
+    [
+      `Message sent to T3 Code thread ${safeId}`,
+      `requestedDelivery: ${delivery}`,
+      `mode: ${mode}`,
+      parsed?.delivery ? `resultDelivery: ${parsed.delivery}` : null,
+      JSON.stringify(parsed, null, 2)
+    ].filter(Boolean).join('\n'),
     config.maxOutputBytes
   );
 }
@@ -706,7 +730,7 @@ async function withT3FullAccessMcpSession(config, { label = 'local-dev-mcp' } = 
     }
 
     const callTool = async (toolName, toolArgs) => {
-      if (!['t3_thread_read', 't3_thread_update', 't3_thread_organize'].includes(toolName)) {
+      if (!['t3_thread_read', 't3_thread_update', 't3_thread_organize', 't3_thread_send'].includes(toolName)) {
         throw new Error(`Tool ${toolName} is not allowed for thread management.`);
       }
       const requestId = `local-dev-mcp-${nextId}`;
