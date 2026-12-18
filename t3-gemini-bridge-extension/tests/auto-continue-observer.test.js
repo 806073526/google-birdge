@@ -1,7 +1,43 @@
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
 const rules = require('../auto-continue-rules.js');
 const observer = require('../content-observer.js');
 const mention = require('../mention-prefix.js');
+
+const extensionDir = path.resolve(__dirname, '..');
+const contentSource = fs.readFileSync(path.join(extensionDir, 'content.js'), 'utf8');
+const backgroundSource = fs.readFileSync(path.join(extensionDir, 'background.js'), 'utf8');
+
+function extractFunction(source, name) {
+  const asyncStart = source.indexOf(`async function ${name}(`);
+  const start = asyncStart >= 0 ? asyncStart : source.indexOf(`function ${name}(`);
+  assert.ok(start >= 0, `缺少函数 ${name}`);
+  const parenStart = source.indexOf('(', start);
+  let parenDepth = 0;
+  let paramEnd = parenStart;
+  for (let i = parenStart; i < source.length; i += 1) {
+    if (source[i] === '(') parenDepth += 1;
+    else if (source[i] === ')') {
+      parenDepth -= 1;
+      if (parenDepth === 0) {
+        paramEnd = i;
+        break;
+      }
+    }
+  }
+  const braceStart = source.indexOf('{', paramEnd);
+  let depth = 0;
+  for (let i = braceStart; i < source.length; i += 1) {
+    if (source[i] === '{') depth += 1;
+    if (source[i] === '}') {
+      depth -= 1;
+      if (depth === 0) return source.slice(start, i + 1);
+    }
+  }
+  throw new Error(`无法提取函数 ${name}`);
+}
 
 // 1) 页面上已有历史消息建立基线后，不应再次触发
 const realQuote = '已完成前半段目录盘点与依赖核对，剩余文件修改与验证步骤尚未执行。本轮工具调用次数已用尽，请回复「继续」以接续执行剩余步骤。';
@@ -425,5 +461,250 @@ for (const fpItem of [
     '历史已处理指纹集合中的任意一条都应保持去重'
   );
 }
+
+// 16) DOM 诊断辅助函数：候选选择器计数与节点祖先链摘要
+const diagNodesBySelector = {
+  'model-response [id^="model-response-message-content"]': [],
+  'model-response': [
+    { tagName: 'MODEL-RESPONSE', id: '', className: 'x1abc', parentNode: { tagName: 'MAIN', id: 'main', parentNode: null } }
+  ],
+  'response-container': [
+    { tagName: 'RESPONSE-CONTAINER', id: 'rc-1', className: 'outer', parentNode: null }
+  ]
+};
+const diagCounts = observer.countSelectorMatches(
+  Object.keys(diagNodesBySelector),
+  (selector) => diagNodesBySelector[selector] || [],
+  () => true
+);
+assert.deepEqual(
+  diagCounts.map((row) => [row.selector, row.rawCount, row.visibleCount, row.acceptedCount]),
+  [
+    ['model-response [id^="model-response-message-content"]', 0, 0, 0],
+    ['model-response', 1, 1, 1],
+    ['response-container', 1, 1, 1]
+  ]
+);
+assert.equal(observer.describeNodeChain(diagNodesBySelector['model-response'][0], 3)[0].tagName, 'model-response');
+assert.equal(observer.describeNodeChain(diagNodesBySelector['model-response'][0], 3)[1].tagName, 'main');
+assert.equal(observer.describeNodeChain(diagNodesBySelector['model-response'][0], 3)[1].id, 'main');
+
+assert.match(backgroundSource, /autoContinueStreak:\s*autoContinue\.streak/);
+assert.match(backgroundSource, /autoContinueLast:\s*autoContinue\.last/);
+assert.match(backgroundSource, /assistantDom:\s*liveTabStatus\.assistantDom \|\| null/);
+assert.match(backgroundSource, /includeDom:\s*true/);
+
+// 17) 新版 Gemini Web DOM（2026-12 实测）：
+// 助手回复 = section[data-test-id="model-response"] 内的 [data-model-response-turn-id]；
+// 用户消息 = section[data-test-id="user-query"]；旧版 model-response/user-query 元素已不存在。
+let fakeDocumentRoot = null;
+
+function makeFakeEl(tag, attrs = {}, text = '') {
+  const el = {
+    tagName: tag.toUpperCase(),
+    nodeName: tag.toUpperCase(),
+    id: attrs.id || '',
+    className: attrs.class || '',
+    isConnected: true,
+    parentElement: null,
+    parentNode: null,
+    children: [],
+    innerText: text,
+    textContent: text,
+    attrs,
+    getClientRects: () => [{ width: 10, height: 10 }],
+    getAttribute: (name) => (name in attrs ? String(attrs[name]) : null),
+    hasAttribute: (name) => name in attrs,
+    matches: (selector) => fakeMatches(el, selector),
+    closest: (selector) => fakeClosest(el, selector),
+    contains: (other) => fakeContains(el, other),
+    compareDocumentPosition: (other) => fakeCompareDocumentPosition(el, other),
+    querySelectorAll: (selector) => {
+      const nodes = fakeQuery(el, selector);
+      const proxy = {
+        forEach: (fn) => nodes.forEach((item) => fn({
+          remove: () => {
+            if (item.parentElement) {
+              item.parentElement.children = item.parentElement.children.filter((child) => child !== item);
+            }
+          }
+        }))
+      };
+      return proxy;
+    },
+    cloneNode: () => {
+      const clone = makeFakeEl(tag, { ...attrs }, text);
+      clone.children = el.children.map((child) => child.cloneNode(true));
+      return clone;
+    }
+  };
+  return el;
+}
+
+function fakeContains(parent, child) {
+  let current = child;
+  while (current) {
+    if (current === parent) return true;
+    current = current.parentElement;
+  }
+  return false;
+}
+
+function fakeDocumentOrder() {
+  const ordered = [];
+  const walk = (node) => {
+    ordered.push(node);
+    for (const child of node.children || []) walk(child);
+  };
+  if (fakeDocumentRoot) walk(fakeDocumentRoot);
+  return ordered;
+}
+
+function fakeCompareDocumentPosition(node, other) {
+  const order = fakeDocumentOrder();
+  const ownIndex = order.indexOf(node);
+  const otherIndex = order.indexOf(other);
+  if (ownIndex === -1 || otherIndex === -1) return 1;
+  if (ownIndex === otherIndex) return 0;
+  if (fakeContains(node, other)) return 20;
+  if (fakeContains(other, node)) return 10;
+  return otherIndex < ownIndex ? 2 : 4;
+}
+
+function fakeMatchOne(el, selector) {
+  const s = String(selector || '').trim();
+  const tagMatch = /^([a-z0-9-]+)/i.exec(s);
+  let attrPart = s.slice(tagMatch ? tagMatch[0].length : 0);
+  if (tagMatch && el.tagName.toLowerCase() !== tagMatch[1].toLowerCase()) return false;
+  if (!attrPart) return true;
+  const negated = attrPart.startsWith(':not(');
+  if (negated) attrPart = attrPart.slice(5, -1).trim();
+  const attrMatch = /^\[([a-z0-9_-]+)(\^?=)?["']?([^"'\]]*)["']?\]$/i.exec(attrPart);
+  if (!attrMatch) return false;
+  const [, attrName, operator, attrValue] = attrMatch;
+  const actual = el.getAttribute(attrName);
+  if (!operator) return negated ? actual === null : actual !== null;
+  const matched = operator === '^='
+    ? String(actual || '').startsWith(attrValue)
+    : String(actual || '') === attrValue;
+  return negated ? !matched : matched;
+}
+
+function fakeMatches(el, selector) {
+  return String(selector || '').split(',').map((s) => s.trim()).filter(Boolean).some((part) => {
+    const tokens = part.split(/\s+/).filter(Boolean);
+    if (!fakeMatchOne(el, tokens[tokens.length - 1])) return false;
+    let ancestor = el.parentElement;
+    for (let i = tokens.length - 2; i >= 0; i -= 1) {
+      while (ancestor && !fakeMatchOne(ancestor, tokens[i])) ancestor = ancestor.parentElement;
+      if (!ancestor) return false;
+      ancestor = ancestor.parentElement;
+    }
+    return true;
+  });
+}
+
+function fakeClosest(el, selector) {
+  let current = el;
+  while (current) {
+    if (fakeMatches(current, selector)) return current;
+    current = current.parentElement;
+  }
+  return null;
+}
+
+function fakeQuery(root, selector) {
+  const out = [];
+  const walk = (node) => {
+    if (fakeMatches(node, selector)) out.push(node);
+    for (const child of node.children || []) walk(child);
+  };
+  for (const child of root.children || []) walk(child);
+  return out;
+}
+
+function appendFake(parent, child) {
+  child.parentElement = parent;
+  child.parentNode = parent;
+  parent.children.push(child);
+  return child;
+}
+
+const fakeChatRoot = makeFakeEl('DIV', { id: 'chat' });
+fakeDocumentRoot = fakeChatRoot;
+const fakeOldUser = appendFake(fakeChatRoot, makeFakeEl('SECTION', { 'data-test-id': 'user-query' }, '第一轮问题'));
+const fakeOldModel = appendFake(fakeChatRoot, makeFakeEl('SECTION', { 'data-test-id': 'model-response' }, '第一轮回复'));
+appendFake(fakeOldModel, makeFakeEl('DIV', { 'data-model-response-turn-id': 'r_old_1' }, '第一轮回复'));
+const fakeLatestExchange = appendFake(fakeChatRoot, makeFakeEl('DIV', { id: 'exchange2', 'data-testid': 'latest-turn-exchange' }));
+const fakeUser = appendFake(fakeLatestExchange, makeFakeEl('SECTION', { 'data-test-id': 'user-query' }, '@Local Windows Dev Mcp 继续'));
+const fakeModel = appendFake(fakeLatestExchange, makeFakeEl('SECTION', { 'data-test-id': 'model-response', 'data-turn-status': 'settled' }, '第二轮回复'));
+appendFake(fakeModel, makeFakeEl('DIV', { 'data-testid': 'spark-thinking-steps' }, '思考中'));
+const fakeContent = appendFake(fakeModel, makeFakeEl('DIV', { 'data-model-response-turn-id': 'r_new_2' }, '本轮工具调用次数已用尽，请回复「继续」以接续执行剩余步骤。'));
+appendFake(fakeModel, makeFakeEl('DIV', { 'data-testid': 'chat-response-action-bar', role: 'toolbar' }, 'thumb_up thumb_down'));
+const fakeDoc = { querySelectorAll: (selector) => fakeQuery(fakeChatRoot, selector) };
+const context = {
+  document: fakeDoc,
+  location: { href: 'https://gemini.google.com/app/91800bc332fd2039' },
+  Node: { DOCUMENT_POSITION_PRECEDING: 2, DOCUMENT_POSITION_FOLLOWING: 4 },
+  observerHelpers: observer,
+  rules,
+  getComputedStyle: () => ({ visibility: 'visible', display: 'block', opacity: '1' }),
+  lastMatchedSelector: ''
+};
+const functionNames = [
+  'findLastUserMessageNode',
+  'isLatestAssistantAfterLastUser',
+  'isNodeAfterLastUserFallback',
+  'isAssistantMessageCandidate',
+  'collectAssistantMessageSelection',
+  'getAssistantNodeDiagnostics',
+  'getAssistantMessageText',
+  'getAssistantNodeKey',
+  'getAssistantParentTurnNode'
+];
+const turnSelectorSource = contentSource.match(/const ASSISTANT_TURN_SELECTOR = \[[\s\S]*?\]\.join\([^)]*\);/);
+const userSelectorSource = contentSource.match(/const USER_TURN_SELECTOR = \[[\s\S]*?\]\.join\([^)]*\);/);
+const assistantSelectorsSource = contentSource.match(/const ASSISTANT_MESSAGE_SELECTORS = \[[\s\S]*?\];/);
+assert.ok(turnSelectorSource && userSelectorSource && assistantSelectorsSource);
+const contentCode = [
+  turnSelectorSource[0],
+  userSelectorSource[0],
+  assistantSelectorsSource[0],
+  'function isVisible(el) { return Boolean(el && el.isConnected && el.getClientRects().length > 0); }',
+  'function isAutoContinueBar() { return false; }',
+  'function normalizeAutoText(value) { return String(value || "").replace(/\\s+/g, " ").trim(); }',
+  'function createAssistantFingerprint(value) { return String(value); }',
+  'function getTailPreview(text, max = 80) { return String(text || "").slice(-max); }',
+  'let autoContinueBar = null;',
+  'let assistantTurnTracker = null;',
+  ...functionNames.map((name) => extractFunction(contentSource, name))
+].join('\n;\n');
+vm.createContext(context);
+vm.runInContext(contentCode, context);
+
+const selectedNew = context.collectAssistantMessageSelection();
+assert.equal(selectedNew.selector, 'section[data-test-id="model-response"]');
+assert.equal(selectedNew.nodes.length, 2);
+assert.equal(selectedNew.nodes[1], fakeModel);
+assert.equal(context.isLatestAssistantAfterLastUser(selectedNew.nodes[1]), true);
+assert.equal(context.isLatestAssistantAfterLastUser(fakeOldModel.children[0]), false);
+assert.equal(context.getAssistantNodeKey(selectedNew.nodes[1]), 'exchange2:model-response');
+assert.equal(context.getAssistantParentTurnNode(selectedNew.nodes[1]), fakeModel);
+assert.equal(context.getAssistantMessageText(selectedNew.nodes[1]), '第二轮回复');
+assert.equal(context.isAssistantMessageCandidate(fakeContent), true);
+assert.equal(context.isAssistantMessageCandidate(fakeModel.children[0]), false, '思考过程不得被当成助手正文');
+assert.equal(context.isAssistantMessageCandidate(fakeUser), false, '用户消息不得被当成助手正文');
+assert.equal(context.isAssistantMessageCandidate(fakeModel.children[2]), true, '操作栏选择器不应抢占正文首选节点');
+assert.equal(fakeOldUser.textContent, '第一轮问题');
+assert.equal(fakeUser.textContent, '@Local Windows Dev Mcp 继续');
+
+const diagnostics = context.getAssistantNodeDiagnostics();
+assert.equal(diagnostics.selector, 'section[data-test-id="model-response"]');
+assert.equal(diagnostics.matchedNodeCount, 2);
+assert.equal(diagnostics.lastUserSelector, 'user-query');
+assert.equal(diagnostics.lastUserTextPreview, '@Local Windows Dev Mcp 继续');
+assert.equal(diagnostics.latestIsAfterLastUser, true);
+assert.match(contentSource, /lastUserSelector:/);
+assert.match(contentSource, /latestIsAfterLastUser:/);
 
 console.log('auto-continue observer passed: history baseline, fast reply, real DOM selection, own-UI confirmation guard, dedupe, stability, scenario A/B, outage and decision guards, duplicate-trigger regression, turn-boundary and streaming safeguards, fingerprint preservation');

@@ -277,14 +277,14 @@ export class MagpieHubClient {
         safeArgs.glob = [...globs, ...secretExcludes];
       } else if (toolName === 'fastctx__inspect_local_file') {
         if (typeof safeArgs.file_path === 'string' && safeArgs.file_path.trim()) {
-          const { resolved } = validatePath(safeArgs.file_path, allowedRoots);
+          const { resolved } = validatePath(safeArgs.file_path, allowedRoots, { readOnly: true });
           safeArgs.file_path = resolved;
         } else if (Array.isArray(safeArgs.files) && safeArgs.files.length > 0) {
           safeArgs.files = safeArgs.files.map((entry) => {
             if (!entry || typeof entry.path !== 'string') {
               throw new Error('Each item in fastctx__inspect_local_file.files requires a valid path.');
             }
-            const { resolved } = validatePath(entry.path, allowedRoots);
+            const { resolved } = validatePath(entry.path, allowedRoots, { readOnly: true });
             return { ...entry, path: resolved };
           });
         } else {

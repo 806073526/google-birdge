@@ -233,9 +233,10 @@ async function appendDebugLog(event, detail = {}) {
 }
 
 async function collectDebugStateSnapshot({ includeLiveTab = false } = {}) {
-  const [settings, counts, extra, resolved, pendingCallbacks] = await Promise.all([
+  const [settings, counts, autoContinue, extra, resolved, pendingCallbacks] = await Promise.all([
     getSettings(),
     getThreadCounts(),
+    getAutoContinueState(),
     chrome.storage.local.get([
       DELIVERY_KEY,
       'pendingEventQueue',
@@ -251,7 +252,11 @@ async function collectDebugStateSnapshot({ includeLiveTab = false } = {}) {
   let liveTabStatus = null;
   if (includeLiveTab && resolved.tab?.id) {
     try {
-      liveTabStatus = await sendTabMessageWithTimeout(resolved.tab.id, { type: 't3-gemini-status' }, 1200);
+      liveTabStatus = await sendTabMessageWithTimeout(
+        resolved.tab.id,
+        { type: 't3-gemini-status', includeDom: true },
+        1800
+      );
     } catch (err) {
       liveTabStatus = { ok: false, error: err?.message || '页面脚本未响应' };
     }
@@ -269,6 +274,8 @@ async function collectDebugStateSnapshot({ includeLiveTab = false } = {}) {
       liveTabUrl: resolved.tab?.url || '',
       mode: effectiveSettings.mode || 'semi',
       maxAutoPerThread: Number(effectiveSettings.maxAutoPerThread) || 5,
+      autoContinueEnabled: effectiveSettings.autoContinueEnabled !== false,
+      autoContinueMaxStreak: Math.min(20, Math.max(1, Number(effectiveSettings.autoContinueMaxStreak) || 5)),
       autoMentionEnabled: effectiveSettings.autoMentionEnabled !== false,
       autoMentionToolName: effectiveSettings.autoMentionToolName || ''
     },
@@ -286,9 +293,15 @@ async function collectDebugStateSnapshot({ includeLiveTab = false } = {}) {
       inputTextContentLen: Number(liveTabStatus.inputTextContentLen) || 0,
       inputHead: liveTabStatus.inputHead || '',
       inputTail: liveTabStatus.inputTail || '',
+      latestAssistantText: liveTabStatus.latestAssistantText || '',
+      assistantNodes: Number(liveTabStatus.assistantNodes) || 0,
+      rulesLoaded: Boolean(liveTabStatus.rulesLoaded),
+      assistantDom: liveTabStatus.assistantDom || null,
       bootCount: Number(liveTabStatus.bootCount) || 0,
       error: liveTabStatus.error || ''
     } : null,
+    autoContinueStreak: autoContinue.streak,
+    autoContinueLast: autoContinue.last,
     counts,
     pendingCount: pendingCallbacks.length,
     pendingCallbacks: pendingCallbacks.map((item) => ({

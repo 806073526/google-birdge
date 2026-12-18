@@ -51,6 +51,54 @@
     return { nodes: [], selector: '' };
   }
 
+  function countSelectorMatches(selectors, queryAll, isCandidate) {
+    const rows = [];
+    for (const selector of selectors || []) {
+      let rawCount = 0;
+      let visibleCount = 0;
+      let acceptedCount = 0;
+      try {
+        const nodes = Array.from(queryAll(selector) || []);
+        rawCount = nodes.length;
+        for (const node of nodes) {
+          try {
+            if (typeof node?.getClientRects === 'function'
+              && typeof node?.isConnected === 'boolean'
+              && typeof getComputedStyle === 'function') {
+              if (node.getClientRects().length > 0) {
+                visibleCount += 1;
+                if (!isCandidate || isCandidate(node)) acceptedCount += 1;
+              }
+              continue;
+            }
+          } catch {}
+          visibleCount += 1;
+          if (!isCandidate || isCandidate(node)) acceptedCount += 1;
+        }
+      } catch {}
+      rows.push({ selector, rawCount, visibleCount, acceptedCount });
+    }
+    return rows;
+  }
+
+  function describeNodeChain(node, maxAncestors = 7) {
+    const chain = [];
+    let current = node;
+    while (current && chain.length < maxAncestors) {
+      const tagName = String(current.tagName || current.nodeName || '').toLowerCase();
+      const id = typeof current.id === 'string' ? current.id : '';
+      let className = '';
+      if (typeof current.className === 'string') className = current.className;
+      else if (current.className && typeof current.className.baseVal === 'string') className = current.className.baseVal;
+      const compactClass = className.replace(/\s+/g, ' ').trim().slice(0, 160);
+      if (tagName || id || compactClass) {
+        chain.push({ tagName, id: id.slice(0, 100), className: compactClass });
+      }
+      current = current.parentElement || current.parentNode || null;
+    }
+    return chain;
+  }
+
   function isConfirmationActionLabel(label, options = {}) {
     const text = normalizeText(label);
     if (!text) return false;
@@ -150,7 +198,8 @@
       if (!node) return '';
       const attr = (typeof node.id === 'string' && node.id)
         || (typeof node.getAttribute === 'function'
-          && (node.getAttribute('data-message-id')
+          && (node.getAttribute('data-model-response-turn-id')
+            || node.getAttribute('data-message-id')
             || node.getAttribute('data-turn-id')
             || node.getAttribute('data-test-id')
             || ''))
@@ -247,6 +296,8 @@
     isNewAssistantFingerprint,
     selectMessageNodes,
     selectMessageNodesWithMeta,
+    countSelectorMatches,
+    describeNodeChain,
     isConfirmationActionLabel,
     isStopButtonDescriptor,
     isLatestAssistantTurnEligible,

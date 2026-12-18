@@ -42,7 +42,7 @@
   - **T3 状态感知方案**：T3 桌面端状态落盘在 `%USERPROFILE%\.t3\userdata\statev2.sqlite`（最新 run 的 `status` 即线程状态）。服务使用 Node 内置 `node:sqlite` 只读查询，结合 `fs.watch` 监听 `statev2.sqlite*` 文件事件即时触发，并以 `t3PollIntervalMs`（默认 60s）低频兜底防漏；无需高频轮询，也不依赖 WebSocket 临时 ticket。
   - **SMTP 安全**：`smtp.user` / `smtp.password`（QQ 邮箱授权码）仅保存在本地 `data/config.json`（已纳入 `guardrails.js` 保护路径），源码不硬编码、日志与审计不回显授权码。默认 `smtp.qq.com:465` SSL，失败回退 `587` STARTTLS。
   - **Magpie 白名单**：Hub 已注册 `codegraph__`、`dbhub-mysql__`、`EvolTaskTools__`、`fastctx__`、`hz-autojs-device-mcp__`、`hz-autojs-project-mcp__`、`magpie-image__`、`magpie-memory__`、`magpie-sessions__` 共 9 个前缀、74 个工具（均已在 `magpieAllowedPrefixes` 中放行）及 `run_code__`（保持拦截，即使配置进 `magpieAllowedPrefixes` 也会被 `magpie-bridge.js` 强制拒绝）；`dbhub-mysql__` 在 `magpieDbAllowWrite=false` 下保持单条只读 SQL 校验，`fastctx__replace` 自动建检查点，`magpie_call_tool` 仅允许白名单前缀。
-- `src/guardrails.js`：基于 `realpath` 校验路径处于白名单目录内，自动禁止读取仓库根目录、`local-dev-mcp/`、`data/`、`auth-state.json` 及 `.env`/`.env.*`（模板文件除外），拦截高危系统命令、递归删除、外部盘符与环境变量注入，单次输出上限 64 KB、命令默认超时 20 秒（上限 60 秒）。
+- `src/guardrails.js`：基于 `realpath` 校验路径处于白名单目录内，自动禁止读取仓库根目录、`local-dev-mcp/`、`data/`、`auth-state.json` 及 `.env`/`.env.*`（模板文件除外），拦截高危系统命令、递归删除、外部盘符与环境变量注入，单次输出上限 64 KB、命令默认超时 20 秒（上限 60 秒）。`fastctx__inspect_local_file` 额外只读放行 `%TEMP%/EvolMergeGuard-MCP`（同时匹配短/长真实路径）；该临时目录不放开写入、编辑、替换或命令执行。
 - `src/audit.js`：记录 OAuth 事件与工具调用审计日志至 `logs/audit-YYYY-MM-DD.jsonl`。
 - `src/config.example.js` / `src/config.js`：配置加载器模板与本机配置模块（`src/config.js` 已被 Git 忽略，拉取代码后由 `config.example.js` 复制并按本机修改）。
 - `data/config.example.json` / `data/config.json`：服务配置模板与本机凭据配置（`data/config.json` 已被 Git 忽略）。

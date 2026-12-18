@@ -1,9 +1,12 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { BASE_DIR, DATA_DIR } from './config.js';
 
 const IS_WIN = process.platform === 'win32';
+
+const EVOL_MERGE_GUARD_TEMP_DIR_NAME = 'EvolMergeGuard-MCP';
 
 function normCmp(p) {
   return IS_WIN ? p.toLowerCase() : p;
@@ -12,11 +15,31 @@ function normCmp(p) {
 export function canonicalizeRoots(allowedRoots) {
   const roots = [];
   for (const r of allowedRoots) {
-    try {
-      const resolved = fs.realpathSync(path.resolve(r));
+    const resolved = resolveWithDeepestRealpath(r);
+    if (!roots.some((root) => isSamePath(root, resolved))) {
       roots.push(resolved);
-    } catch {
-      roots.push(path.resolve(r));
+    }
+  }
+  return roots;
+}
+
+function isSamePath(a, b) {
+  return normCmp(path.resolve(a)) === normCmp(path.resolve(b));
+}
+
+export function getReadOnlyAllowedRoots() {
+  const tempRoot = path.join(os.tmpdir(), EVOL_MERGE_GUARD_TEMP_DIR_NAME);
+  const roots = [];
+  let nativeRealTempRoot = null;
+  try {
+    nativeRealTempRoot = fs.realpathSync.native(tempRoot);
+  } catch {
+    // 临时目录尚未创建时，仍保留基于 os.tmpdir() 的候选根目录。
+  }
+  for (const candidate of [tempRoot, nativeRealTempRoot]) {
+    if (!candidate) continue;
+    if (!roots.some((root) => isSamePath(root, candidate))) {
+      roots.push(candidate);
     }
   }
   return roots;
@@ -28,7 +51,7 @@ function resolveWithDeepestRealpath(targetPath) {
   let cur = abs;
   while (true) {
     if (fs.existsSync(cur)) {
-      const realBase = fs.realpathSync(cur);
+      const realBase = fs.realpathSync.native(cur);
       return parts.length > 0 ? path.join(realBase, ...parts.reverse()) : realBase;
     }
     const parent = path.dirname(cur);
@@ -73,7 +96,7 @@ export function isProtectedPath(targetPath) {
 }
 
 export function validatePath(inputPath, allowedRoots, options = {}) {
-  const { allowProtected = false, baseDir = null } = options;
+  const { allowProtected = false, baseDir = null, readOnly = false } = options;
   if (!inputPath || typeof inputPath !== 'string') {
     throw new Error('Path must be a non-empty string.');
   }
@@ -94,14 +117,24 @@ export function validatePath(inputPath, allowedRoots, options = {}) {
     }
   }
 
+  const existsBeforeResolve = fs.existsSync(candidate);
   const realTarget = resolveWithDeepestRealpath(candidate);
-  const canonicalRoots = canonicalizeRoots(allowedRoots);
+  const candidateRoots = readOnly
+    ? [...allowedRoots, ...getReadOnlyAllowedRoots()]
+    : allowedRoots;
+  const canonicalRoots = canonicalizeRoots(candidateRoots);
 
   const matchedRoot = canonicalRoots.find((root) => isInsideRoot(realTarget, root));
   if (!matchedRoot) {
     throw new Error(
-      `Access denied: "${inputPath}" resolves outside allowed workspace roots (${canonicalRoots.join(', ')}).`
+      `Access denied: "${inputPath}" resolves outside allowed workspace roots (${canonicalizeRoots(allowedRoots).join(', ')}).`
     );
+  }
+
+  const readOnlyTempRoots = readOnly ? canonicalizeRoots(getReadOnlyAllowedRoots()) : [];
+  const isInsideReadOnlyTemp = readOnlyTempRoots.some((root) => isInsideRoot(realTarget, root));
+  if (isInsideReadOnlyTemp && !existsBeforeResolve) {
+    throw new Error(`Access denied: "${inputPath}" does not exist; read-only temp roots only allow existing files.`);
   }
 
   if (!allowProtected && isProtectedPath(realTarget)) {

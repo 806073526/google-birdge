@@ -26,6 +26,40 @@
   const AUTO_CONTINUE_COOLDOWN_MS = 4000;
   const AUTO_CONTINUE_POLL_MS = 5000;
   const AUTO_CONTINUE_STABLE_MS = 800;
+  const ASSISTANT_TURN_SELECTOR = [
+    'model-response',
+    'response-container',
+    'section[data-test-id="model-response"]'
+  ].join(', ');
+  const USER_TURN_SELECTOR = [
+    'user-query',
+    'user-message',
+    'user-message-content',
+    '.user-query-container',
+    'section[data-test-id="user-query"]'
+  ].join(', ');
+  const ASSISTANT_MESSAGE_SELECTORS = [
+    'section[data-test-id="model-response"]',
+    'section[data-test-id="model-response"] [data-model-response-turn-id]',
+    'model-response [id^="model-response-message-content"]',
+    '[id^="model-response-message-content"]',
+    'model-response message-content .markdown',
+    'model-response message-content',
+    'model-response .model-response-text',
+    'response-container .model-response-text',
+    'response-container message-content .markdown',
+    'response-container message-content',
+    'model-response .markdown',
+    'model-response [data-test-id="response-content"]',
+    'model-response .response-content',
+    '.response-container .response-content',
+    'model-response',
+    '[data-test-id="response-content"]',
+    '.model-response-text',
+    'message-content',
+    'model-response-message-content',
+    '.markdown'
+  ];
   const INFLIGHT_SEND_LOCK_TTL_MS = 15000;
   const rules = globalThis.T3AutoContinueRules || null;
   const mentionPrefix = globalThis.T3MentionPrefix || null;
@@ -414,6 +448,7 @@
 
   function findLastUserMessageNode() {
     const selectors = [
+      'section[data-test-id="user-query"]',
       'user-query',
       '[data-turn="user"]',
       '[data-message-author-role="user"]',
@@ -432,7 +467,7 @@
       }
       for (const node of matches) {
         if (!node || seen.has(node) || !isVisible(node)) continue;
-        if (node.closest('model-response, response-container')) continue;
+        if (node.closest(ASSISTANT_TURN_SELECTOR)) continue;
         seen.add(node);
         nodes.push(node);
       }
@@ -453,13 +488,12 @@
 
   function isLatestAssistantAfterLastUser(node) {
     if (!node) return false;
-    const assistantTurn = node.closest?.('model-response, response-container') || node;
     const lastUserNode = findLastUserMessageNode();
     if (!lastUserNode) return true;
     if (observerHelpers?.isNodeAfterLastUser) {
-      return observerHelpers.isNodeAfterLastUser(assistantTurn, lastUserNode);
+      return observerHelpers.isNodeAfterLastUser(node, lastUserNode);
     }
-    return isNodeAfterLastUserFallback(assistantTurn, lastUserNode);
+    return isNodeAfterLastUserFallback(node, lastUserNode);
   }
 
   function isNodeAfterLastUserFallback(latestNode, lastUserNode) {
@@ -862,36 +896,27 @@
     return collectAssistantMessageSelection().nodes;
   }
 
-  function collectAssistantMessageSelection() {
-    // Prefer the actual Gemini Web message-content node; each assistant turn
-    // has one. Fall back progressively so older/newer DOM builds still work.
-    const orderedSelectors = [
-      'model-response [id^="model-response-message-content"]',
-      '[id^="model-response-message-content"]',
-      'model-response message-content .markdown',
-      'model-response message-content',
-      'model-response .model-response-text',
-      'response-container .model-response-text',
-      'response-container message-content .markdown',
-      'response-container message-content',
-      'model-response .markdown',
-      'model-response [data-test-id="response-content"]',
-      'model-response .response-content',
-      '.response-container .response-content',
-      'model-response',
-      '[data-test-id="response-content"]',
-      '.model-response-text',
-      'message-content',
-      // Last resorts if Gemini changes custom element names in a future build.
-      'model-response-message-content',
-      '.markdown'
-    ];
-    const isCandidate = (node) => (
+  function isAssistantMessageCandidate(node) {
+    return (
       isVisible(node)
       && !isAutoContinueBar(node)
       && !node.closest('rich-textarea, input, textarea, [contenteditable="true"]')
-      && !node.closest('user-query, user-message, user-message-content, .user-query-container')
+      && !node.closest(USER_TURN_SELECTOR)
+      && !node.matches?.([
+        '.model-thoughts',
+        '[data-test-id="spark-thinking-steps"]',
+        '[data-testid="spark-thinking-steps"]',
+        '[data-testid*="thinking" i]',
+        '[data-testid*="thought" i]'
+      ].join(', '))
     );
+  }
+
+  function collectAssistantMessageSelection() {
+    // Prefer the actual Gemini Web message-content node; each assistant turn
+    // has one. Fall back progressively so older/newer DOM builds still work.
+    const orderedSelectors = ASSISTANT_MESSAGE_SELECTORS;
+    const isCandidate = isAssistantMessageCandidate;
     if (observerHelpers?.selectMessageNodes) {
       if (observerHelpers.selectMessageNodesWithMeta) {
         return observerHelpers.selectMessageNodesWithMeta(
@@ -922,6 +947,151 @@
     return { nodes: [], selector: '' };
   }
 
+  function getAssistantNodeDiagnostics() {
+    const selection = collectAssistantMessageSelection();
+    const nodes = selection.nodes || [];
+    const latestNode = nodes[nodes.length - 1] || null;
+    const probeSelectors = Array.from(new Set([
+      ...ASSISTANT_MESSAGE_SELECTORS,
+      'section[data-test-id="model-response"] [data-model-response-turn-id]',
+      'section[data-test-id="model-response"]',
+      'section[data-test-id="user-query"]',
+      '[data-test-id="model-response"]',
+      '[data-test-id="user-query"]',
+      '[data-test-id="latest-turn-exchange"]',
+      '[data-model-response-turn-id]',
+      'model-response',
+      'response-container',
+      'message-content',
+      'model-response-message-content',
+      '.model-response-text',
+      '.response-content',
+      '[data-test-id="response-content"]',
+      '.markdown'
+    ]));
+    const selectorCounts = observerHelpers?.countSelectorMatches
+      ? observerHelpers.countSelectorMatches(
+        probeSelectors,
+        (selector) => document.querySelectorAll(selector),
+        isAssistantMessageCandidate
+      )
+      : [];
+    const chainSelectors = [
+      'section[data-test-id="model-response"] [data-model-response-turn-id]',
+      'section[data-test-id="model-response"]',
+      '[data-test-id="model-response"]',
+      'section[data-test-id="user-query"]',
+      '[data-test-id="user-query"]',
+      '[data-model-response-turn-id]',
+      'model-response [id^="model-response-message-content"]',
+      '[id^="model-response-message-content"]',
+      'model-response message-content',
+      'response-container message-content',
+      'model-response .response-content',
+      '[data-test-id="response-content"]',
+      '.model-response-text',
+      'model-response',
+      'response-container',
+      'message-content'
+    ];
+    const candidateChains = {};
+    for (const selector of chainSelectors) {
+      let visibleNodes = [];
+      try {
+        visibleNodes = Array.from(document.querySelectorAll(selector)).filter(isVisible);
+      } catch {}
+      const last = visibleNodes[visibleNodes.length - 1] || null;
+      if (!last) continue;
+      candidateChains[selector] = observerHelpers?.describeNodeChain
+        ? observerHelpers.describeNodeChain(last, 8)
+        : [];
+    }
+    const customElements = {};
+    try {
+      for (const el of document.querySelectorAll('*')) {
+        const tag = String(el.tagName || '').toLowerCase();
+        if (!tag.includes('-')) continue;
+        customElements[tag] = (customElements[tag] || 0) + 1;
+      }
+    } catch {}
+    const compactAttrs = (el, maxAttrs = 18) => {
+      const attrs = {};
+      try {
+        for (const attr of Array.from(el.attributes || []).slice(0, maxAttrs)) {
+          if (attr.name === 'style' || attr.name === 'jslog') continue;
+          attrs[attr.name] = String(attr.value || '').slice(0, 160);
+        }
+      } catch {}
+      return attrs;
+    };
+    const articleSamples = [];
+    try {
+      const articles = Array.from(document.querySelectorAll(
+        'section[data-test-id="model-response"], section[data-test-id="user-query"], article, [role="article"], model-response, response-container, user-query, message-content'
+      ));
+      for (const el of articles) {
+        if (!isVisible(el)) continue;
+        const text = String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!text) continue;
+        articleSamples.push({
+          tag: String(el.tagName || '').toLowerCase(),
+          attrs: compactAttrs(el),
+          textLen: text.length,
+          textHead: text.slice(0, 120),
+          textTail: text.slice(-120),
+          childTags: Array.from(el.children || [])
+            .slice(0, 12)
+            .map((child) => {
+              const attrs = compactAttrs(child);
+              const marker = String(
+                attrs['data-inline-copy-host']
+                || attrs['data-model-response-turn-id']
+                || attrs['data-test-id']
+                || attrs['data-testid']
+                || attrs.role
+                || attrs.id
+                || ''
+              ).slice(0, 100);
+              return `${String(child.tagName || '').toLowerCase()}${marker ? `[${marker}]` : ''}`;
+            }),
+          buttons: Array.from(el.querySelectorAll('button, [role="button"]'))
+            .slice(0, 10)
+            .map((btn) => ({
+              aria: btn.getAttribute('aria-label') || '',
+              testId: btn.getAttribute('data-test-id') || '',
+              text: String(btn.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40)
+            }))
+            .filter((item) => item.aria || item.testId || item.text)
+        });
+        if (articleSamples.length >= 28) break;
+      }
+    } catch {}
+    let lastUserNode = null;
+    try {
+      lastUserNode = findLastUserMessageNode();
+    } catch {}
+    const latestAssistantNode = nodes[nodes.length - 1] || null;
+    return {
+      checkedAt: Date.now(),
+      url: location.href,
+      selector: selection.selector || '',
+      matchedNodeCount: nodes.length,
+      matchedTextCount: nodes.map((node) => getAssistantMessageText(node)).filter(Boolean).length,
+      lastUserSelector: lastUserNode ? (lastUserNode.getAttribute?.('data-test-id') || lastUserNode.tagName?.toLowerCase() || '') : '',
+      lastUserTextPreview: lastUserNode
+        ? String(lastUserNode.innerText || lastUserNode.textContent || '').replace(/\s+/g, ' ').trim().slice(-120)
+        : '',
+      latestIsAfterLastUser: latestAssistantNode ? isLatestAssistantAfterLastUser(latestAssistantNode) : false,
+      latestNodeChain: latestNode && observerHelpers?.describeNodeChain
+        ? observerHelpers.describeNodeChain(latestNode, 8)
+        : [],
+      selectorCounts,
+      candidateChains,
+      customElements: Object.fromEntries(Object.entries(customElements).slice(0, 80)),
+      articleSamples
+    };
+  }
+
   function getAssistantMessageText(node) {
     if (!node) return '';
     const clone = node.cloneNode(true);
@@ -930,6 +1100,11 @@
       'thoughts',
       'thinking-overlay',
       'model-thoughts-body',
+      '[data-testid="spark-thinking-steps"]',
+      '[data-testid*="thinking" i]',
+      '[data-testid*="thought" i]',
+      '[data-testid="chat-response-action-bar"]',
+      '[data-testid*="response-action" i]',
       'mat-expansion-panel[class*="thought" i]',
       '.thoughts-container',
       '.thinking-container',
@@ -974,6 +1149,15 @@
   function getAssistantNodeKey(node) {
     if (!node) return '';
     if (assistantTurnTracker) return assistantTurnTracker.getNodeKey(node);
+    const responseTurnId = node.getAttribute?.('data-model-response-turn-id') || '';
+    if (responseTurnId) return responseTurnId;
+    const testId = node.getAttribute?.('data-test-id') || '';
+    if (testId === 'model-response') {
+      const wrapperId = node.parentElement?.closest?.('[id]')?.id
+        || node.parentElement?.parentElement?.id
+        || '';
+      if (wrapperId) return `${wrapperId}:model-response`;
+    }
     if (node.id) return node.id;
     const attr = node.getAttribute?.('data-message-id')
       || node.getAttribute?.('data-turn-id')
@@ -986,7 +1170,7 @@
 
   function getAssistantParentTurnNode(node) {
     if (!node || typeof node.closest !== 'function') return node || null;
-    const turn = node.closest('model-response, response-container, [data-turn-id], [data-message-id]');
+    const turn = node.closest(`${ASSISTANT_TURN_SELECTOR}, [data-turn-id], [data-message-id]`);
     return turn || node;
   }
 
@@ -3160,7 +3344,8 @@
         inputHead: currentText.slice(0, 60),
         inputTail: currentText.slice(-60),
         bootCount: Number(window.__t3GeminiBridgeBootCount || 0),
-        lastFillDiag
+        lastFillDiag,
+        assistantDom: message.includeDom === true ? getAssistantNodeDiagnostics() : null
       });
       return false;
     }
