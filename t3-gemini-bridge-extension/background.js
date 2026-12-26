@@ -275,7 +275,7 @@ async function collectDebugStateSnapshot({ includeLiveTab = false } = {}) {
       mode: effectiveSettings.mode || 'semi',
       maxAutoPerThread: Number(effectiveSettings.maxAutoPerThread) || 5,
       autoContinueEnabled: effectiveSettings.autoContinueEnabled !== false,
-      autoContinueMaxStreak: Math.min(20, Math.max(1, Number(effectiveSettings.autoContinueMaxStreak) || 5)),
+      autoContinueMaxStreak: Math.min(2000, Math.max(1, Number(effectiveSettings.autoContinueMaxStreak) || 2000)),
       autoMentionEnabled: effectiveSettings.autoMentionEnabled !== false,
       autoMentionToolName: effectiveSettings.autoMentionToolName || ''
     },
@@ -2432,7 +2432,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           tabId,
           bound: Boolean(resolved.tab?.id && Number(resolved.tab.id) === Number(tabId) && tabId !== undefined),
           enabled: resolved.settings ? resolved.settings.autoContinueEnabled !== false : true,
-          maxStreak: Math.min(20, Math.max(1, Number(settings.autoContinueMaxStreak) || 5)),
+          maxStreak: Math.min(2000, Math.max(1, Number(settings.autoContinueMaxStreak) || 2000)),
           streak: autoContinue.streak
         });
       })

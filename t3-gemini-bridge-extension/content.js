@@ -66,8 +66,11 @@
   const observerHelpers = globalThis.T3ContentObserverHelpers || null;
   const routeQueue = globalThis.T3BridgeRouteQueue || null;
   const pendingConsumption = globalThis.T3PendingConsumption || null;
-  const OWN_UI_SELECTOR = '#t3-gemini-bridge-toast, #t3-auto-continue-bar, #t3-bridge-switch-bar, #t3-switch-countdown-bar, #t3-pending-indicator';
-  const GEMINI_OWN_UI_IDS = new Set(['t3-bridge-switch-bar', 't3-switch-countdown-bar', 't3-pending-indicator', 't3-auto-continue-bar']);
+  const OWN_UI_SELECTOR = '#t3-gemini-bridge-toast, #t3-auto-continue-bar, #t3-bridge-switch-bar, #t3-switch-countdown-bar, #t3-pending-indicator, #t3-quick-continue-group, #t3-quick-continue-btn, #t3-append-continue-btn';
+  const GEMINI_OWN_UI_IDS = new Set(['t3-bridge-switch-bar', 't3-switch-countdown-bar', 't3-pending-indicator', 't3-auto-continue-bar', 't3-quick-continue-group', 't3-quick-continue-btn', 't3-append-continue-btn']);
+  const QUICK_CONTINUE_GROUP_ID = 't3-quick-continue-group';
+  const QUICK_CONTINUE_BTN_ID = 't3-quick-continue-btn';
+  const APPEND_CONTINUE_BTN_ID = 't3-append-continue-btn';
 
   const processedEventIds = new Set();
   const queuedIds = new Set();
@@ -80,12 +83,19 @@
   let observer = null;
   let observerTimer = null;
   let storageReady = Promise.resolve();
-  let autoContinueConfig = { enabled: true, maxStreak: 5, bound: false, streak: 0 };
+  let autoContinueConfig = { enabled: true, maxStreak: 2000, bound: false, streak: 0 };
   let autoContinuePollTimer = null;
   let autoContinuePending = null;
   let autoContinueCountdownTimer = null;
   let autoContinueLastFingerprint = '';
   let autoContinueBar = null;
+  let quickContinueGroup = null;
+  let quickContinueBtn = null;
+  let appendContinueBtn = null;
+  let quickContinueInFlight = false;
+  let quickContinueFeedbackTimer = null;
+  let appendContinueInFlight = false;
+  let appendContinueFeedbackTimer = null;
   let autoContinueProgrammaticSend = false;
   let assistantBaselineReady = false;
   const assistantTurnTracker = observerHelpers?.createAssistantTurnTracker
@@ -624,7 +634,7 @@
   let pendingNewChatSubmit = null;
 
   function isExtensionCallbackMessage(text) {
-    return /\[T3回调\]/i.test(String(text || ''));
+    return /\[(?:T3|Orca)回调\]/i.test(String(text || ''));
   }
 
   function hasCallbackAnchorTag(text) {
@@ -1192,9 +1202,13 @@
     let summary = '';
     let isWarning = false;
     if (action === 'scheduled') {
-      summary = reason.includes('工具脱绑') ? '已触发(工具脱绑重挂)' : '已触发(上限续跑)';
+      if (reason.includes('工具脱绑')) summary = '已触发(工具脱绑重挂)';
+      else if (reason.includes('@工具续发')) summary = '已触发(@工具续发)';
+      else summary = '已触发(上限续跑)';
     } else if (action === 'matched') {
-      summary = reason.includes('工具脱绑') ? '命中(工具脱绑重挂)' : '命中(上限续跑)';
+      if (reason.includes('工具脱绑')) summary = '命中(工具脱绑重挂)';
+      else if (reason.includes('@工具续发')) summary = '命中(@工具续发)';
+      else summary = '命中(上限续跑)';
     } else if (action === 'sent') {
       summary = reason.startsWith('已触发') ? reason.split('：')[0] : '已自动发送「继续」';
     } else if (action === 'filled') {
@@ -1231,7 +1245,7 @@
       if (response?.ok) {
         autoContinueConfig = {
           enabled: response.enabled !== false,
-          maxStreak: Math.min(20, Math.max(1, Number(response.maxStreak) || 5)),
+          maxStreak: Math.min(2000, Math.max(1, Number(response.maxStreak) || 2000)),
           bound: response.bound === true,
           streak: Number(response.streak) || 0
         };
@@ -1689,16 +1703,398 @@
     layoutCornerOverlays();
   }
 
+  function isDarkTheme() {
+    try {
+      const rootEl = document.documentElement;
+      const bodyEl = document.body;
+      if (rootEl?.classList?.contains('dark-theme') || bodyEl?.classList?.contains('dark-theme')) return true;
+      if (rootEl?.getAttribute?.('data-theme') === 'dark' || bodyEl?.getAttribute?.('data-theme') === 'dark') return true;
+      const bg = typeof getComputedStyle === 'function' && bodyEl
+        ? String(getComputedStyle(bodyEl).backgroundColor || '')
+        : '';
+      const rgbMatch = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)$/i.exec(bg);
+      if (rgbMatch && (rgbMatch[4] === undefined || Number(rgbMatch[4]) > 0.1)) {
+        const lum = (0.2126 * Number(rgbMatch[1]) + 0.7152 * Number(rgbMatch[2]) + 0.0722 * Number(rgbMatch[3])) / 255;
+        return lum < 0.45;
+      }
+      if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+        return Boolean(window.matchMedia('(prefers-color-scheme: dark)')?.matches);
+      }
+    } catch {}
+    return true;
+  }
+
+  function applyQuickContinueButtonTheme(btn) {
+    if (!btn) return;
+    const dark = isDarkTheme();
+    btn.style.background = dark ? 'rgba(30, 41, 59, 0.92)' : 'rgba(255, 255, 255, 0.94)';
+    btn.style.color = dark ? '#f8fafc' : '#0f172a';
+    btn.style.borderColor = dark ? 'rgba(148, 163, 184, 0.35)' : 'rgba(148, 163, 184, 0.48)';
+    btn.style.boxShadow = dark ? '0 4px 14px rgba(0, 0, 0, 0.38)' : '0 4px 14px rgba(15, 23, 42, 0.14)';
+  }
+
+  function setButtonFeedback(kind, label, resetAfterMs = 0) {
+    const isAppend = kind === 'append';
+    const timer = isAppend ? appendContinueFeedbackTimer : quickContinueFeedbackTimer;
+    if (timer) clearTimeout(timer);
+    if (isAppend) appendContinueFeedbackTimer = null;
+    else quickContinueFeedbackTimer = null;
+    const btn = isAppend ? appendContinueBtn : quickContinueBtn;
+    if (!btn) return;
+    btn.textContent = label;
+    if (resetAfterMs > 0) {
+      const nextTimer = setTimeout(() => {
+        if (isAppend) {
+          appendContinueFeedbackTimer = null;
+          if (appendContinueBtn && !appendContinueInFlight) appendContinueBtn.textContent = '追加续跑';
+        } else {
+          quickContinueFeedbackTimer = null;
+          if (quickContinueBtn && !quickContinueInFlight) quickContinueBtn.textContent = '快速续跑';
+        }
+      }, resetAfterMs);
+      if (isAppend) appendContinueFeedbackTimer = nextTimer;
+      else quickContinueFeedbackTimer = nextTimer;
+    }
+  }
+
+  function setQuickContinueButtonFeedback(label, resetAfterMs = 0) {
+    setButtonFeedback('quick', label, resetAfterMs);
+  }
+
+  function setAppendContinueButtonFeedback(label, resetAfterMs = 0) {
+    setButtonFeedback('append', label, resetAfterMs);
+  }
+
+  function styleQuickActionButton(btn, title) {
+    btn.type = 'button';
+    btn.title = title;
+    btn.setAttribute('data-t3-own-ui', '1');
+    btn.style.cssText = [
+      'padding:6px 11px',
+      'border-radius:999px',
+      'border:1px solid rgba(148,163,184,0.35)',
+      'font:500 12px/1.4 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif',
+      'cursor:pointer',
+      'user-select:none',
+      'backdrop-filter:blur(8px)',
+      'transition:opacity .15s ease,transform .12s ease,background-color .15s ease'
+    ].join(';');
+    applyQuickContinueButtonTheme(btn);
+  }
+
+  async function appendTextToInput(el, payloadText) {
+    const appendBody = String(payloadText ?? '').trim();
+    if (!el || !appendBody) return { ok: false, reason: '未找到 Gemini 输入框' };
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+      const rawCurrent = String(el.value || '');
+      const needsSpace = rawCurrent.trim().length > 0 && !/\s$/.test(rawCurrent);
+      const toAppend = needsSpace ? ` ${appendBody}` : appendBody;
+      const nextValue = `${rawCurrent}${toAppend}`;
+      setNativeValue(el, nextValue);
+      dispatchInputEvents(el, toAppend, 'insertText');
+      return { ok: true, text: getInputText(el) || nextValue };
+    }
+    const beforeText = getInputText(el);
+    const rawVisible = String(
+      (typeof el.innerText === 'string' && el.innerText)
+        ? el.innerText
+        : (el.textContent || '')
+    ).replace(/[\uFEFF\u200B-\u200F\u2060-\u206F]/g, '');
+    const needsSpace = beforeText.length > 0 && !/\s$/.test(rawVisible);
+    const toAppend = needsSpace ? ` ${appendBody}` : appendBody;
+    try {
+      el.focus?.();
+      const selection = typeof window !== 'undefined' ? window.getSelection?.() : null;
+      if (selection && typeof document.createRange === 'function') {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        range.collapse(false);
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+    } catch {}
+    let execInserted = false;
+    try {
+      execInserted = Boolean(document.execCommand?.('insertText', false, toAppend));
+    } catch {
+      execInserted = false;
+    }
+    const beforeComparable = normalizeInputComparable(beforeText);
+    for (const waitMs of [0, 25, 50]) {
+      if (normalizeInputComparable(getInputText(el)).length > beforeComparable.length) break;
+      if (waitMs > 0) await sleep(waitMs);
+    }
+    const afterExecComparable = normalizeInputComparable(getInputText(el));
+    if (afterExecComparable.length <= beforeComparable.length) {
+      if (typeof el.appendChild === 'function' && typeof document.createTextNode === 'function') {
+        try {
+          el.appendChild(document.createTextNode(toAppend));
+        } catch {
+          el.textContent = `${beforeText}${toAppend}`;
+        }
+      } else {
+        el.textContent = `${beforeText}${toAppend}`;
+      }
+      dispatchInputEvents(el, toAppend, 'insertText');
+      await sleep(20);
+    } else if (execInserted) {
+      dispatchInputEvents(el, '', 'insertText');
+    } else {
+      dispatchInputEvents(el, '', 'insertText');
+    }
+    try {
+      const selection = typeof window !== 'undefined' ? window.getSelection?.() : null;
+      if (selection && typeof document.createRange === 'function') {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        range.collapse(false);
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+    } catch {}
+    return { ok: true, text: getInputText(el) };
+  }
+
+  async function triggerAppendContinue() {
+    if (appendContinueInFlight) {
+      return { ok: false, action: 'in-flight', reason: '正在追加中' };
+    }
+    ensureQuickContinueButton();
+    appendContinueInFlight = true;
+    if (appendContinueBtn) {
+      appendContinueBtn.disabled = true;
+      appendContinueBtn.style.opacity = '0.68';
+      appendContinueBtn.style.cursor = 'wait';
+    }
+    setAppendContinueButtonFeedback('追加中…');
+    try {
+      if (typeof location !== 'undefined' && location.hostname && location.hostname !== 'gemini.google.com') {
+        showToast('追加续跑失败：当前页面不是 Gemini 会话页', 'warn');
+        setAppendContinueButtonFeedback('追加失败', 2000);
+        return { ok: false, action: 'url_mismatch', reason: '当前页面不是 Gemini 会话页' };
+      }
+      const input = findInput();
+      if (!input) {
+        showToast('追加续跑失败：未找到 Gemini 输入框', 'warn');
+        setAppendContinueButtonFeedback('追加失败', 2000);
+        return { ok: false, action: 'no-input', reason: '未找到 Gemini 输入框' };
+      }
+      const settings = await getSettingsForMention();
+      const rawMentionName = String(settings?.autoMentionToolName || '').trim();
+      const mentionName = rawMentionName || 'Local Windows Dev Mcp';
+      const appendPayload = withMentionPrefix(mentionName, '继续');
+      const res = await appendTextToInput(input, appendPayload);
+      if (!res?.ok) {
+        showToast(`追加续跑失败：${res?.reason || '写入失败'}`, 'warn');
+        setAppendContinueButtonFeedback('追加失败', 2000);
+        return { ok: false, action: 'failed', reason: res?.reason || '写入失败' };
+      }
+      setAppendContinueButtonFeedback('已追加', 1500);
+      showToast(`已追加「${appendPayload}」（未发送）`);
+      return { ok: true, action: 'appended', text: res.text || appendPayload, payload: appendPayload };
+    } catch (err) {
+      const reason = err?.message || String(err);
+      showToast(`追加续跑失败：${reason}`, 'error');
+      setAppendContinueButtonFeedback('追加失败', 2000);
+      return { ok: false, action: 'failed', reason };
+    } finally {
+      appendContinueInFlight = false;
+      if (appendContinueBtn) {
+        appendContinueBtn.disabled = false;
+        appendContinueBtn.style.opacity = '1';
+        appendContinueBtn.style.cursor = 'pointer';
+      }
+    }
+  }
+
+  async function triggerQuickContinue() {
+    if (quickContinueInFlight) {
+      return { ok: false, action: 'in-flight', reason: '正在发送中' };
+    }
+    const btn = ensureQuickContinueButton();
+    quickContinueInFlight = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.style.opacity = '0.68';
+      btn.style.cursor = 'wait';
+    }
+    setQuickContinueButtonFeedback('发送中…');
+    cancelAutoContinue();
+    const item = {
+      callbackId: `quick-continue-${now()}`,
+      callbackText: '继续',
+      mode: 'full',
+      autoSendAllowed: true,
+      event: {},
+      manual: false,
+      quickContinue: true,
+      targetChatUrl: normalizeTargetChatUrl(typeof location !== 'undefined' ? location.href : ''),
+      autoContinue: { scenario: 'manual-quick', scenarioLabel: '快速续跑' }
+    };
+    try {
+      const result = await processItem(item);
+      if (result?.action === 'sent') {
+        clearAutoContinueStreakOnManualSend();
+        setQuickContinueButtonFeedback('已发送', 1800);
+      } else if (result?.action === 'filled') {
+        setQuickContinueButtonFeedback('已填入', 1800);
+      } else {
+        showToast(`快速续跑未发送：${result?.reason || '请稍后重试'}`, 'warn');
+        setQuickContinueButtonFeedback('发送失败', 2000);
+      }
+      return result;
+    } catch (err) {
+      const reason = err?.message || String(err);
+      showToast(`快速续跑失败：${reason}`, 'error');
+      setQuickContinueButtonFeedback('发送失败', 2000);
+      return { ok: false, action: 'failed', reason };
+    } finally {
+      quickContinueInFlight = false;
+      if (quickContinueBtn) {
+        quickContinueBtn.disabled = false;
+        quickContinueBtn.style.opacity = '1';
+        quickContinueBtn.style.cursor = 'pointer';
+      }
+    }
+  }
+
+  function ensureQuickContinueButton() {
+    const dedupeById = (id) => {
+      let list = [];
+      try {
+        if (typeof document.querySelectorAll === 'function') {
+          list = Array.from(document.querySelectorAll(`#${id}`) || []);
+        } else if (typeof document.getElementById === 'function') {
+          const single = document.getElementById(id);
+          if (single) list = [single];
+        }
+      } catch {}
+      for (let i = 1; i < list.length; i += 1) {
+        try { list[i]?.remove?.(); } catch {}
+      }
+      return list[0] || null;
+    };
+    const existingGroup = dedupeById(QUICK_CONTINUE_GROUP_ID) || (quickContinueGroup && quickContinueGroup.isConnected ? quickContinueGroup : null);
+    const existingQuick = dedupeById(QUICK_CONTINUE_BTN_ID) || (quickContinueBtn && quickContinueBtn.isConnected ? quickContinueBtn : null);
+    const existingAppend = dedupeById(APPEND_CONTINUE_BTN_ID) || (appendContinueBtn && appendContinueBtn.isConnected ? appendContinueBtn : null);
+
+    let group = existingGroup;
+    if (!group) {
+      group = document.createElement('div');
+      group.id = QUICK_CONTINUE_GROUP_ID;
+      group.setAttribute('data-t3-own-ui', '1');
+      group.style.cssText = [
+        'position:fixed',
+        'right:16px',
+        'bottom:16px',
+        'z-index:2147483645',
+        'display:flex',
+        'align-items:center',
+        'gap:6px'
+      ].join(';');
+    }
+    let quickBtn = existingQuick;
+    if (!quickBtn) {
+      quickBtn = document.createElement('button');
+      quickBtn.id = QUICK_CONTINUE_BTN_ID;
+      quickBtn.textContent = '快速续跑';
+      styleQuickActionButton(quickBtn, '门禁模式：空闲且输入框为空时自动填入并发送');
+      quickBtn.addEventListener('click', (event) => {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        triggerQuickContinue().catch(() => {});
+      });
+    } else {
+      applyQuickContinueButtonTheme(quickBtn);
+    }
+    let appendBtn = existingAppend;
+    if (!appendBtn) {
+      appendBtn = document.createElement('button');
+      appendBtn.id = APPEND_CONTINUE_BTN_ID;
+      appendBtn.textContent = '追加续跑';
+      styleQuickActionButton(appendBtn, '无门禁模式：不发送，直接向输入框末尾追加续跑文本');
+      appendBtn.addEventListener('click', (event) => {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        triggerAppendContinue().catch(() => {});
+      });
+    } else {
+      applyQuickContinueButtonTheme(appendBtn);
+    }
+    if (quickBtn.parentElement !== group) group.appendChild?.(quickBtn);
+    if (appendBtn.parentElement !== group) group.appendChild?.(appendBtn);
+    if (!group.isConnected) {
+      (document.body || document.documentElement)?.appendChild?.(group);
+    }
+    quickContinueGroup = group;
+    quickContinueBtn = quickBtn;
+    appendContinueBtn = appendBtn;
+    layoutCornerOverlays();
+    return quickBtn;
+  }
+
+  function removeQuickContinueButton() {
+    if (quickContinueFeedbackTimer) {
+      clearTimeout(quickContinueFeedbackTimer);
+      quickContinueFeedbackTimer = null;
+    }
+    if (appendContinueFeedbackTimer) {
+      clearTimeout(appendContinueFeedbackTimer);
+      appendContinueFeedbackTimer = null;
+    }
+    quickContinueInFlight = false;
+    appendContinueInFlight = false;
+    try {
+      if (typeof document.querySelectorAll === 'function') {
+        for (const id of [QUICK_CONTINUE_GROUP_ID, QUICK_CONTINUE_BTN_ID, APPEND_CONTINUE_BTN_ID]) {
+          for (const node of Array.from(document.querySelectorAll(`#${id}`) || [])) {
+            node?.remove?.();
+          }
+        }
+      }
+    } catch {}
+    for (const ref of [quickContinueBtn, appendContinueBtn, quickContinueGroup]) {
+      if (ref) {
+        try { ref.remove?.(); } catch {}
+      }
+    }
+    quickContinueGroup = null;
+    quickContinueBtn = null;
+    appendContinueBtn = null;
+  }
+
   function layoutCornerOverlays() {
     const gap = 10;
     const viewportHeight = window.innerHeight || 800;
+    const viewportWidth = window.innerWidth || 1280;
     let cursorBottom = 16;
+    const quickHost = (typeof document.getElementById === 'function' ? document.getElementById(QUICK_CONTINUE_GROUP_ID) : null)
+      || quickContinueGroup
+      || (typeof document.getElementById === 'function' ? document.getElementById(QUICK_CONTINUE_BTN_ID) : null)
+      || quickContinueBtn;
+    if (quickHost && quickHost.isConnected) {
+      let quickBottom = cursorBottom;
+      try {
+        const inputEl = findInput();
+        const composerEl = inputEl?.closest?.('rich-textarea') || inputEl;
+        const inputRect = composerEl?.getBoundingClientRect?.();
+        if (inputRect && inputRect.width > 0 && inputRect.height > 0) {
+          const btnLeftEstimate = viewportWidth - 210;
+          if (inputRect.right > btnLeftEstimate && inputRect.bottom > viewportHeight - 64 && inputRect.top > 120) {
+            quickBottom = Math.min(viewportHeight - 80, Math.max(16, Math.round(viewportHeight - inputRect.top + 10)));
+          }
+        }
+      } catch {}
+      quickHost.style.bottom = `${quickBottom}px`;
+      const quickHeight = quickHost.offsetHeight || 30;
+      cursorBottom = quickBottom + quickHeight + gap;
+    }
     const pendingEl = document.getElementById('t3-pending-indicator');
     if (pendingEl && pendingEl.isConnected) {
       pendingEl.style.bottom = `${cursorBottom}px`;
       const pendingHeight = pendingEl.offsetHeight || 0;
       if (pendingHeight > 0) cursorBottom += pendingHeight + gap;
-      else cursorBottom = 110;
+      else cursorBottom = Math.max(110, cursorBottom + 94);
     }
     const autoBar = document.getElementById('t3-auto-continue-bar');
     if (autoBar && autoBar.isConnected) {
@@ -1730,6 +2126,15 @@
   }
 
   function swallowOwnUiTrustedEvent(event) {
+    const element = event?.target && event.target.nodeType === 1 ? event.target : event?.target?.parentElement;
+    if (element && (
+      element.id === QUICK_CONTINUE_GROUP_ID
+      || element.id === QUICK_CONTINUE_BTN_ID
+      || element.id === APPEND_CONTINUE_BTN_ID
+      || element.closest?.(`#${QUICK_CONTINUE_GROUP_ID}`)
+    )) {
+      return;
+    }
     if (event?.isTrusted && isOwnPendingUiNode(event.target)) {
       event.stopPropagation();
     }
@@ -1856,7 +2261,9 @@
     }
 
     const actionText = verdict.actionText || '继续';
-    const scenarioLabel = verdict.scenario === 'B' ? '工具脱绑重挂' : '上限续跑';
+    const scenarioLabel = verdict.scenario === 'B'
+      ? '工具脱绑重挂'
+      : (verdict.scenario === 'mention' ? '@工具续发' : '上限续跑');
     if (Number(config.streak) >= Number(config.maxStreak)) {
       showToast(`已达到连续自动续跑上限（${config.maxStreak} 次），已暂停自动回复“${actionText}”`, 'warn');
       recordAutoContinueResult({ action: 'paused-limit', reason: `连续上限 ${config.maxStreak} 次`, fingerprint, matchedRule: verdict.reason });
@@ -2541,7 +2948,7 @@
     let lastChangeAt = now();
     let mismatchSince = 0;
     while (now() - started < timeoutMs) {
-      if (!isCurrentChatTarget(targetChatUrl)) {
+      if (targetChatUrl && !isCurrentChatTarget(targetChatUrl)) {
         return { ok: false, action: 'rejected-target', reason: '发送前检测到会话已切换，已中止自动发送' };
       }
       const input = findInput();
@@ -2621,16 +3028,32 @@
   }
 
   async function processItem(item) {
+    const isQuickContinue = item?.quickContinue === true;
     const targetChatUrl = String(item?.targetChatUrl || '');
     const expectedConversationId = String(
       item?.expectedConversationId || item?.event?.conversationId || item?.event?.sourceChatId || ''
     ).trim();
-    if (!targetChatUrl || !isExpectedConversationMatched(targetChatUrl, expectedConversationId)) {
+    const isTargetAllowed = () => (
+      isQuickContinue
+        ? (!targetChatUrl || isCurrentChatTarget(targetChatUrl))
+        : isExpectedConversationMatched(targetChatUrl, expectedConversationId)
+    );
+    if (!isQuickContinue) {
+      if (!targetChatUrl || !isExpectedConversationMatched(targetChatUrl, expectedConversationId)) {
+        return {
+          ok: false,
+          action: 'url_mismatch',
+          errorCode: 'url_mismatch',
+          reason: 'url_mismatch：当前 Gemini 会话路径与目标 conversationId 不一致，已拒绝写入输入框',
+          retryable: false
+        };
+      }
+    } else if (typeof location !== 'undefined' && location.hostname && location.hostname !== 'gemini.google.com') {
       return {
         ok: false,
         action: 'url_mismatch',
         errorCode: 'url_mismatch',
-        reason: 'url_mismatch：当前 Gemini 会话路径与目标 conversationId 不一致，已拒绝写入输入框',
+        reason: '当前页面不是 Gemini 会话页',
         retryable: false
       };
     }
@@ -2660,8 +3083,12 @@
     if (processing) {
       return { ok: false, action: 'queued', reason: '上一条发送仍在处理中', retryable: true };
     }
-    const busy = busyReason();
-    if (busy) return { ok: false, action: 'queued', reason: busy, retryable: true };
+    if (!isQuickContinue) {
+      const busy = busyReason();
+      if (busy) return { ok: false, action: 'queued', reason: busy, retryable: true };
+    } else if (isGenerating()) {
+      return { ok: false, action: 'busy-generating', reason: 'Gemini 正在生成回复，请稍候', retryable: false };
+    }
 
     processing = true;
     const previousProgrammaticSend = autoContinueProgrammaticSend;
@@ -2681,9 +3108,10 @@
     };
     try {
       const settings = await getSettingsForMention();
-      const mentionName = settings.autoMentionEnabled !== false
-        ? String(settings.autoMentionToolName || '').trim()
-        : '';
+      const rawMentionName = String(settings.autoMentionToolName || '').trim();
+      const mentionName = isQuickContinue
+        ? (rawMentionName || 'Local Windows Dev Mcp')
+        : (settings.autoMentionEnabled !== false ? rawMentionName : '');
       outgoingText = withMentionPrefix(mentionName, item.callbackText);
       diagMeta.expectedLen = outgoingText.length;
       wantAutoSend = !item.manual && item.mode === 'full' && item.autoSendAllowed === true;
@@ -2702,7 +3130,7 @@
       if (!currentInput) {
         return { ok: false, action: 'queued', reason: '未找到 Gemini 输入框', retryable: true };
       }
-      if (!isExpectedConversationMatched(targetChatUrl, expectedConversationId)) {
+      if (!isTargetAllowed()) {
         return {
           ok: false,
           action: 'url_mismatch',
@@ -2740,7 +3168,7 @@
       await sleep(SETTLE_AFTER_FILL_MS);
 
       if (!wantAutoSend) {
-        if (!isCurrentChatTarget(targetChatUrl)) {
+        if (!isTargetAllowed()) {
           return { ok: false, action: 'rejected-target', reason: '填入后检测到会话已切换', retryable: false };
         }
         const suffix = item.manual ? '，请确认后手动发送' : '，请确认后手动回车发送';
@@ -2789,7 +3217,7 @@
         }
         const cur = findInput();
         const curText = cur ? getInputText(cur) : '';
-        if (settled.retryable === true || (cur && isCurrentChatTarget(targetChatUrl) && isOwnedExtensionDraft(curText, outgoingText))) {
+        if (settled.retryable === true || (cur && isTargetAllowed() && isOwnedExtensionDraft(curText, outgoingText))) {
           const cleaned = await cleanupOwnedFill(cur, outgoingText, targetChatUrl);
           recordFillDiag({
             ...diagMeta,
@@ -2835,7 +3263,7 @@
         const retryBtn = findSendButton();
         if (retryBtn && isButtonEnabled(retryBtn)) btn = retryBtn;
       }
-      if (!isExpectedConversationMatched(targetChatUrl, expectedConversationId)) {
+      if (!isTargetAllowed()) {
         return {
           ok: false,
           action: 'url_mismatch',
@@ -2847,7 +3275,7 @@
       sendAttempted = true;
       let clicked = tryClickSend(btn);
       if (!clicked) {
-        if (!isExpectedConversationMatched(targetChatUrl, expectedConversationId)) {
+        if (!isTargetAllowed()) {
           return {
             ok: false,
             action: 'url_mismatch',
@@ -2870,7 +3298,7 @@
         if (stillInput && getInputText(stillInput).length > 0) {
           const currentText = getInputText(stillInput).replace(/\s+/g, ' ').trim();
           const expectedText = String(outgoingText || '').replace(/\s+/g, ' ').trim();
-          if (!isCurrentChatTarget(targetChatUrl)) {
+          if (targetChatUrl && !isCurrentChatTarget(targetChatUrl)) {
             return { ok: false, action: 'rejected-target', reason: '兜底发送前检测到会话已切换，已中止发送', retryable: false };
           }
           if (!inputTextMatchesExpected(currentText, expectedText)) {
@@ -2924,9 +3352,11 @@
           cleanedUp: false,
           inputTag: after?.tagName || ''
         });
-        showToast(item.autoContinue
-          ? `已自动发送「${item.callbackText}」（${item.autoContinue.scenarioLabel}）`
-          : 'T3 回调已填入并自动发送');
+        showToast(item.quickContinue
+          ? `已发送「${outgoingText}」（快速续跑）`
+          : (item.autoContinue
+              ? `已自动发送「${item.callbackText}」（${item.autoContinue.scenarioLabel}）`
+              : 'T3 回调已填入并自动发送'));
         return { ok: true, action: 'sent', fillDiag: lastFillDiag };
       }
 
@@ -2949,7 +3379,7 @@
       return { ok: false, action: 'queued', reason: retryReason, retryable: true, fillDiag: lastFillDiag };
     } catch (err) {
       let cleanedUp = false;
-      if (wroteInThisAttempt && !sendConfirmed && wantAutoSend && outgoingText && isCurrentChatTarget(targetChatUrl)) {
+      if (wroteInThisAttempt && !sendConfirmed && wantAutoSend && outgoingText && isTargetAllowed()) {
         cleanedUp = (await cleanupOwnedFill(findInput(), outgoingText, targetChatUrl)).cleaned;
       }
       recordFillDiag({
@@ -3092,6 +3522,9 @@
     }
     try {
       observer = new MutationObserver((mutations) => {
+        if (!quickContinueGroup || !quickContinueGroup.isConnected || !quickContinueBtn || !quickContinueBtn.isConnected || !appendContinueBtn || !appendContinueBtn.isConnected) {
+          ensureQuickContinueButton();
+        }
         onDomActivity();
         if (assistantBaselineReady && !processing) {
           const relevant = mutations.some((mutation) => {
@@ -3164,6 +3597,7 @@
   }
 
   function onSpaNavigation() {
+    ensureQuickContinueButton();
     reportLocationIfChanged();
     if (pendingNewChatSubmit && Date.now() <= pendingNewChatSubmit.expiresAt) {
       const normalized = normalizeTargetChatUrl(location.href);
@@ -3427,7 +3861,9 @@
         }
         await reportAutoContinueStatus(
           Number(autoContinueConfig.streak) >= Number(autoContinueConfig.maxStreak) ? 'paused-limit' : 'matched',
-          verdict.scenario === 'B' ? '命中(工具脱绑重挂)' : '命中(上限续跑)',
+          verdict.scenario === 'B'
+            ? '命中(工具脱绑重挂)'
+            : (verdict.scenario === 'mention' ? '命中(@工具续发)' : '命中(上限续跑)'),
           { matchedRule: verdict.reason }
         );
         sendResponse({ ok: true, action: 'matched', scenario: verdict.scenario, reason: verdict.reason });
@@ -3621,6 +4057,7 @@
       autoContinueBar.remove();
       autoContinueBar = null;
     }
+    removeQuickContinueButton();
     const toast = document.getElementById('t3-gemini-bridge-toast');
     if (toast) toast.remove();
     pendingQueue = [];
@@ -3666,6 +4103,7 @@
   window.__t3GeminiBridgeBootCount = Number(window.__t3GeminiBridgeBootCount || 0) + 1;
   storageReady = restoreQueue();
   startAutoContinueWatcher();
+  ensureQuickContinueButton();
   initialized = true;
   fetchPendingCallbacksFromBackground();
   reportLocationIfChanged();

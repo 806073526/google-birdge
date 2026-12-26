@@ -11,9 +11,11 @@ import {
   isProtectedPath
 } from './guardrails.js';
 import { auditLog } from './audit.js';
+import { recordGeminiWebToolUsage } from './gemini-usage-logger.js';
 import { createCheckpoint, listCheckpoints, rollbackCheckpoint } from './checkpoints.js';
 import { startJob, getJob, listJobs, stopJob } from './jobs.js';
 import { MagpieHubClient, listMagpieSkills, readMagpieSkill } from './magpie-bridge.js';
+import { sendMail, redactSmtpSecrets, isValidEmailAddress } from './mailer.js';
 import {
   t3HandoffStart,
   t3ThreadList,
@@ -22,12 +24,26 @@ import {
   t3ThreadRename,
   t3ThreadSettle
 } from './t3-bridge.js';
+import {
+  orcaStatus,
+  orcaHandoffStart,
+  orcaSessionList,
+  orcaSessionShow,
+  orcaSessionSend,
+  getOrcaAgentShow,
+  getOrcaAgentRead
+} from './orca-bridge.js';
 
 let sharedMagpieClient = null;
 let t3Monitor = null;
+let orcaMonitor = null;
 
 export function attachT3NotificationMonitor(monitor) {
   t3Monitor = monitor;
+}
+
+export function attachOrcaNotificationMonitor(monitor) {
+  orcaMonitor = monitor;
 }
 function getMagpieClient(config) {
   if (!sharedMagpieClient) {
@@ -137,8 +153,28 @@ async function audited(toolName, targetSummary, extra, fn) {
   }
 }
 
-export function registerDevTools(server, config) {
+const DEFAULT_REMINDER_RECIPIENT = '806073526@qq.com';
+const MAX_REMINDER_SUBJECT_LENGTH = 200;
+const MAX_REMINDER_BODY_LENGTH = 50000;
+
+export function registerDevTools(rawServer, config) {
   const allowedRoots = canonicalizeRoots(config.allowedRoots);
+  const server = {
+    registerTool(name, definition, handler) {
+      return rawServer.registerTool(name, definition, async (args, extra) => {
+        let result;
+        try {
+          result = await handler(args, extra);
+          return result;
+        } catch (err) {
+          result = textResult(`Error: ${err?.message || String(err)}`, true);
+          throw err;
+        } finally {
+          recordGeminiWebToolUsage({ toolName: name, args, result, config });
+        }
+      });
+    }
+  };
 
   server.registerTool(
     'list_roots',
@@ -726,7 +762,7 @@ export function registerDevTools(server, config) {
     'magpie_list_tools',
     {
       title: 'List Magpie Hub Tools',
-      description: 'Discover whitelisted tools on the local Magpie MCP Hub (codegraph, fastctx, magpie-memory, magpie-sessions, read-only dbhub-mysql, magpie-image, hz-autojs-device-mcp, hz-autojs-project-mcp, read-only EvolTaskTools/ZenTao). Use filter to inspect full inputSchemas.',
+      description: 'Discover whitelisted tools on the local Magpie MCP Hub (codegraph, fastctx, magpie-memory, magpie-sessions, read-only dbhub-mysql, magpie-image, hz-autojs-device-mcp, hz-autojs-project-mcp, EvolTaskTools — ZenTao read/write, merge guard, onsite impact, cloud SQL, Wiki, Modao, APP debug, remote Java diag, and local pipeline control plane). Use filter to inspect full inputSchemas.',
       inputSchema: {
         filter: z.string().optional().describe('Optional keyword/prefix filter (e.g. "hz-autojs", "magpie-sessions", "device_screenshot")'),
         includeSchemas: z.boolean().optional().describe('Include full JSON inputSchema (default true when <=10 tools match, false for full list to avoid truncation)')
@@ -825,8 +861,88 @@ export function registerDevTools(server, config) {
       })
   );
 
-  // 云端网页端使用的 4 个 T3 编排工具继续留在公网 /mcp 端点。
+  server.registerTool(
+    'send_reminder_email',
+    {
+      title: 'Send Reminder Email',
+      description: `Send a plain-text reminder email via the configured local QQ SMTP relay (defaults to ${DEFAULT_REMINDER_RECIPIENT}).`,
+      inputSchema: {
+        subject: z
+          .string()
+          .trim()
+          .min(1, 'Subject is required.')
+          .max(MAX_REMINDER_SUBJECT_LENGTH, `Subject must be at most ${MAX_REMINDER_SUBJECT_LENGTH} characters.`)
+          .describe(`Email subject (required, trimmed, max ${MAX_REMINDER_SUBJECT_LENGTH} characters)`),
+        body: z
+          .string()
+          .min(1, 'Body is required.')
+          .max(MAX_REMINDER_BODY_LENGTH, `Body must be at most ${MAX_REMINDER_BODY_LENGTH} characters.`)
+          .refine((v) => v.trim().length > 0, 'Body must not be blank.')
+          .describe(`Plain-text email body (required, max ${MAX_REMINDER_BODY_LENGTH} characters)`),
+        to: z
+          .string()
+          .trim()
+          .email('Recipient must be a valid email address.')
+          .max(254, 'Recipient email address is too long.')
+          .optional()
+          .describe(`Optional recipient email address (defaults to ${DEFAULT_REMINDER_RECIPIENT})`)
+      },
+      annotations: { destructiveHint: false }
+    },
+    async ({ subject, body, to }, extra) => {
+      const recipient = (to && to.trim()) || config.reminderEmailTo || DEFAULT_REMINDER_RECIPIENT;
+      return audited('send_reminder_email', recipient, extra, async () => {
+        const cleanSubject = String(subject ?? '').replace(/[\r\n]+/g, ' ').trim();
+        if (!cleanSubject) {
+          return textResult('Error: Subject is required.', true);
+        }
+        if (cleanSubject.length > MAX_REMINDER_SUBJECT_LENGTH) {
+          return textResult(`Error: Subject must be at most ${MAX_REMINDER_SUBJECT_LENGTH} characters.`, true);
+        }
+        const cleanBody = String(body ?? '');
+        if (!cleanBody.trim()) {
+          return textResult('Error: Body is required.', true);
+        }
+        if (!isValidEmailAddress(recipient)) {
+          return textResult('Error: Recipient must be a valid email address.', true);
+        }
+
+        const mailSender = typeof config?.sendMail === 'function' ? config.sendMail : sendMail;
+        try {
+          const result = await mailSender(config, {
+            to: recipient,
+            subject: cleanSubject,
+            text: cleanBody
+          });
+          const smtpHost = result?.host || config?.smtp?.host || 'smtp.qq.com';
+          const smtpPort = result?.port ?? config?.smtp?.port ?? 465;
+          const smtpSecure = result?.secure ?? config?.smtp?.secure ?? true;
+          const fromAddr = result?.from || config?.smtp?.from || config?.smtp?.user || '(configured sender)';
+          const lines = [
+            'Reminder email sent successfully.',
+            `to: ${result?.to || recipient}`,
+            `from: ${fromAddr}`,
+            `subject: ${cleanSubject}`,
+            `transport: ${smtpHost}:${smtpPort} (${smtpSecure ? 'SSL' : 'STARTTLS'})`
+          ];
+          if (result?.messageId) {
+            lines.push(`messageId: ${result.messageId}`);
+          }
+          if (result?.fallbackFromError) {
+            lines.push(`fallbackNote: ${redactSmtpSecrets(result.fallbackFromError, config)}`);
+          }
+          return textResult(redactSmtpSecrets(lines.join('\n'), config));
+        } catch (err) {
+          const safeMessage = redactSmtpSecrets(err?.message || String(err), config);
+          return textResult(`Error: ${safeMessage}`, true);
+        }
+      });
+    }
+  );
+
+  // 云端网页端使用的 T3 编排工具与 Orca 编排工具并行挂载在公网 /mcp 端点。
   registerT3WebTools(server, config);
+  registerOrcaWebTools(server, config);
 }
 
 function extractAndStripCbTagFallback(message) {
@@ -1120,6 +1236,318 @@ function registerT3WebTools(server, config) {
       audited('t3_thread_rename', args.threadId, extra, async () => {
         const out = await t3ThreadRename(args, config);
         return textResult(out);
+      })
+  );
+}
+
+async function captureOrcaBaseline(sessionId, config) {
+  if (!sessionId) {
+    return { baselineUpdatedAt: 0, baselineAssistantCount: 0, baselineLastAssistantHash: '' };
+  }
+  try {
+    const [showRes, readRes] = await Promise.all([
+      getOrcaAgentShow(sessionId, config).catch(() => null),
+      getOrcaAgentRead(sessionId, config, { limit: 8 }).catch(() => null)
+    ]);
+    const place = Array.isArray(showRes?.places) ? showRes.places[0] : null;
+    const entries = Array.isArray(readRes?.entries) ? readRes.entries : [];
+    const assistants = entries.filter((m) => m && m.role === 'assistant' && typeof m.text === 'string' && m.text.trim());
+    const lastText = assistants.length > 0 ? assistants[assistants.length - 1].text : (place?.lastAssistantMessage || '');
+    const cryptoMod = await import('node:crypto');
+    return {
+      baselineUpdatedAt: Number(place?.updatedAt || 0),
+      baselineAssistantCount: assistants.length,
+      baselineLastAssistantHash: lastText
+        ? cryptoMod.default.createHash('sha1').update(String(lastText)).digest('hex').slice(0, 12)
+        : ''
+    };
+  } catch {
+    return { baselineUpdatedAt: 0, baselineAssistantCount: 0, baselineLastAssistantHash: '' };
+  }
+}
+
+function registerOrcaWebTools(server, config) {
+  const allowedRoots = canonicalizeRoots(config.allowedRoots);
+
+  server.registerTool(
+    'orca_status',
+    {
+      title: 'Orca Runtime, Agents & Bots Status',
+      description: 'Inspect local Orca Desktop runtime health, installed agents, registered worktrees, Chinese Bot cluster, and Bot Groups summary.',
+      inputSchema: {},
+      annotations: { readOnlyHint: true }
+    },
+    async (_args, extra) =>
+      audited('orca_status', 'status', extra, async () => {
+        const out = await orcaStatus(config);
+        return textResult(out);
+      })
+  );
+
+  server.registerTool(
+    'orca_handoff_start',
+    {
+      title: 'Handoff Task to Local Orca Bot, Group, or Agent',
+      description: 'Dispatch a task from Gemini Web to local Orca Desktop in either Bot/Group mode (e.g. bot="技术组长" or group="Evol 研发团队") or Agent Worktree mode (projectPath + agent + optional model/worktreeName). Supports sourceChatId / sourceUrl / [cb:<id>] callback routing with strict fail-closed protection.',
+      inputSchema: {
+        message: z.string().min(1).describe('Full task prompt, context, and acceptance criteria to send to Orca'),
+        bot: z.string().optional().describe('Target Orca Bot name or ID (e.g. "技术组长", "技术总监", "前端工程师", "后端工程师", "产品经理", "测试工程师")'),
+        group: z.string().optional().describe('Target Orca Bot Group name or ID (e.g. "Evol 研发团队")'),
+        chatId: z.string().optional().describe('Optional specific chat ID for Bot mode'),
+        newChat: z.boolean().optional().describe('Start a new Bot chat instead of Home Chat in Bot mode (default false)'),
+        projectPath: z.string().optional().describe('Absolute project path inside allowed roots for Agent Worktree mode (e.g. E:\\evolWork)'),
+        agent: z.string().optional().describe('Agent CLI id for Worktree mode (e.g. "antigravity", "codex", "gemini"; defaults to Orca default)'),
+        model: z.string().optional().describe('Optional provider model id for Worktree mode'),
+        effort: z.string().optional().describe('Optional reasoning effort for Worktree mode (requires model)'),
+        worktreeName: z.string().optional().describe('Optional new worktree name to create via orca worktree create (Worktree mode)'),
+        baseBranch: z.string().optional().describe('Optional base branch ref when creating a new worktree'),
+        surface: z.enum(['chat', 'terminal']).optional().describe('Optional launch surface override in Worktree mode'),
+        title: z.string().optional().describe('Optional short title/subject for callback labeling or new Bot chat'),
+        steer: z.boolean().optional().describe('Steer a busy Bot/Group chat (--now) instead of queueing (default false)'),
+        sourceChatId: z.string().optional().describe('Optional originating Gemini conversation ID so completion callbacks strictly route back to this chat'),
+        sourceUrl: z.string().optional().describe('Optional originating Gemini chat URL')
+      },
+      annotations: { destructiveHint: false }
+    },
+    async (args, extra) =>
+      audited('orca_handoff_start', args.group || args.bot || args.projectPath || 'orca', extra, async () => {
+        const requestDispatchedAt = new Date().toISOString();
+        const extractTag = typeof config.extractAndStripCallbackTag === 'function'
+          ? config.extractAndStripCallbackTag
+          : extractAndStripCbTagFallback;
+        const { chatId: tagChatId, cleanMessage } = extractTag(args.message);
+        const ctx = config.resolveDispatchContext?.({
+          dispatchedAt: requestDispatchedAt,
+          sourceUrl: args.sourceUrl || '',
+          sourceChatId: args.sourceChatId || tagChatId || '',
+          message: args.message
+        }) || { sourceUrl: '', sourceChatId: null, ambiguousSource: true, sourceOrigin: 'ambiguous' };
+        const cleanArgs = {
+          ...args,
+          message: cleanMessage || args.message
+        };
+
+        const result = await orcaHandoffStart(cleanArgs, config, allowedRoots);
+        const isAmbiguous = Boolean(ctx.ambiguousSource || !ctx.sourceUrl || !ctx.sourceChatId);
+
+        if (orcaMonitor && result?.meta?.sessionId) {
+          try {
+            const baseline = result.meta.method === 'agent.send'
+              ? { baselineUpdatedAt: 0, baselineAssistantCount: 0, baselineLastAssistantHash: '' }
+              : await captureOrcaBaseline(result.meta.sessionId, config);
+            const tracked = orcaMonitor.trackDispatch({
+              sessionId: result.meta.sessionId,
+              requestId: result.meta.requestId || null,
+              method: result.meta.method || '',
+              botName: result.meta.botName || '',
+              groupName: result.meta.groupName || '',
+              agent: result.meta.agent || '',
+              projectPath: result.meta.projectPath || '',
+              title: result.meta.title || args.title || '',
+              sourceUrl: isAmbiguous ? '' : (ctx.sourceUrl || ''),
+              sourceChatId: isAmbiguous ? null : (ctx.sourceChatId || ''),
+              sourceTitle: isAmbiguous ? '' : (ctx.sourceTitle || ''),
+              sourceOrigin: ctx.sourceOrigin || (isAmbiguous ? 'ambiguous' : 'explicit'),
+              ambiguousSource: isAmbiguous,
+              updateSource: !isAmbiguous,
+              ...baseline
+            });
+            orcaMonitor.publishDispatched?.({
+              sessionId: result.meta.sessionId,
+              turnId: tracked?.pendingTurn?.turnId || result.meta.requestId || null,
+              title: result.meta.title || args.title || '',
+              dispatchedAt: new Date().toISOString(),
+              sourceUrl: isAmbiguous ? '' : (ctx.sourceUrl || ''),
+              sourceChatId: isAmbiguous ? null : (ctx.sourceChatId || ''),
+              sourceHost: isAmbiguous ? '' : (ctx.sourceHost || 'gemini.google.com'),
+              sourceOrigin: ctx.sourceOrigin || (isAmbiguous ? 'ambiguous' : 'explicit'),
+              ambiguousSource: isAmbiguous
+            });
+          } catch {
+            // Never break handoff on callback bookkeeping
+          }
+        }
+
+        const finalText = isAmbiguous
+          ? `${result.text}\n[Callback Notice] 未收到明确会话 ID（sourceChatId: null, ambiguousSource: true），本次 Orca 派发不会自动回调到任何网页会话（严禁盲猜会话）。请在调用时传入 sourceChatId 或保留 [cb:<id>] 锚点。`
+          : result.text;
+        return textResult(finalText);
+      })
+  );
+
+  server.registerTool(
+    'orca_session_list',
+    {
+      title: 'List Local Orca Bot Chats & Agent Sessions',
+      description: 'List Orca Bot Groups, Bot chats, and active Agent worktree sessions with optional bot, group, or projectPath filters.',
+      inputSchema: {
+        bot: z.string().optional().describe('Optional Bot name or ID filter (e.g. "技术组长")'),
+        group: z.string().optional().describe('Optional Bot Group name or ID filter (e.g. "Evol 研发团队")'),
+        projectPath: z.string().optional().describe('Optional whitelisted project path filter for worktree agent sessions'),
+        includeClosed: z.boolean().optional().describe('Include closed bot chats (default false)'),
+        limit: z.number().int().min(1).max(100).optional().describe('Max sessions per section (default 30)')
+      },
+      annotations: { readOnlyHint: true }
+    },
+    async (args, extra) =>
+      audited('orca_session_list', args.bot || args.group || args.projectPath || 'all', extra, async () => {
+        const out = await orcaSessionList(args, config, allowedRoots);
+        return textResult(out);
+      })
+  );
+
+  server.registerTool(
+    'orca_session_show',
+    {
+      title: 'Show Orca Session Status & Latest Replies',
+      description: 'Inspect the latest state and recent conversation entries of an Orca Bot chat, Group responder session, or Agent worktree session.',
+      inputSchema: {
+        sessionId: z.string().optional().describe('Orca session ID (orca_session_id:<id> or bare <id>, or Bot/Group name)'),
+        bot: z.string().optional().describe('Optional Bot name (resolves to its Home Chat when sessionId is omitted)'),
+        group: z.string().optional().describe('Optional Group name (resolves to its default responder session when sessionId is omitted)'),
+        limit: z.number().int().min(1).max(100).optional().describe('How many recent entries to return (default 12)')
+      },
+      annotations: { readOnlyHint: true }
+    },
+    async (args, extra) =>
+      audited('orca_session_show', args.sessionId || args.group || args.bot || 'unknown', extra, async () => {
+        const out = await orcaSessionShow(args, config);
+        return textResult(out);
+      })
+  );
+
+  server.registerTool(
+    'orca_session_send',
+    {
+      title: 'Send Follow-up to Orca Session',
+      description: 'Send a follow-up instruction to an existing Orca Bot chat, Group responder session, or Agent session. Supports sourceChatId / sourceUrl / [cb:<id>] callback binding.',
+      inputSchema: {
+        sessionId: z.string().optional().describe('Target Orca session ID (orca_session_id:<id>, bare <id>, or terminal handle)'),
+        bot: z.string().optional().describe('Optional Bot name (alternative to sessionId; targets its Home Chat or its session in group)'),
+        group: z.string().optional().describe('Optional Group name (alternative to sessionId; targets default responder or specified bot in that group)'),
+        message: z.string().min(1).describe('Follow-up instruction for Orca'),
+        steer: z.boolean().optional().describe('Steer the currently running turn (--now / --interrupt) instead of queueing (default false)'),
+        sourceChatId: z.string().optional().describe('Optional originating Gemini conversation ID to bind or update callback routing'),
+        sourceUrl: z.string().optional().describe('Optional originating Gemini chat URL')
+      },
+      annotations: { destructiveHint: false }
+    },
+    async (args, extra) =>
+      audited('orca_session_send', args.sessionId || args.group || args.bot || 'unknown', extra, async () => {
+        const requestDispatchedAt = new Date().toISOString();
+        const extractTag = typeof config.extractAndStripCallbackTag === 'function'
+          ? config.extractAndStripCallbackTag
+          : extractAndStripCbTagFallback;
+        const { chatId: tagChatId, cleanMessage } = extractTag(args.message);
+        const ctx = config.resolveDispatchContext?.({
+          dispatchedAt: requestDispatchedAt,
+          sourceUrl: args.sourceUrl || '',
+          sourceChatId: args.sourceChatId || tagChatId || '',
+          message: args.message
+        }) || { sourceUrl: '', sourceChatId: null, ambiguousSource: true, sourceOrigin: 'ambiguous' };
+        const cleanArgs = {
+          ...args,
+          message: cleanMessage || args.message
+        };
+
+        const result = await orcaSessionSend(cleanArgs, config);
+        let unresolvedNotice = false;
+
+        if (orcaMonitor && result?.meta?.sessionId) {
+          try {
+            const sid = result.meta.sessionId;
+            const existingEntry = orcaMonitor.state?.tracked?.[sid];
+            const hasExplicitOrUniqueSubmit = Boolean(
+              ctx.sourceUrl
+              && ctx.sourceChatId
+              && !ctx.ambiguousSource
+              && (ctx.sourceOrigin === 'explicit' || ctx.sourceOrigin === 'submit-queue')
+            );
+            const hasAnchoredExisting = Boolean(
+              existingEntry?.sourceUrl
+              && existingEntry?.sourceChatId
+              && !existingEntry?.ambiguousSource
+            );
+            const baseline = result.meta.method === 'agent.send'
+              ? { baselineUpdatedAt: 0, baselineAssistantCount: 0, baselineLastAssistantHash: '' }
+              : await captureOrcaBaseline(sid, config);
+
+            let tracked;
+            if (hasExplicitOrUniqueSubmit) {
+              tracked = orcaMonitor.trackDispatch({
+                sessionId: sid,
+                requestId: result.meta.requestId || null,
+                method: result.meta.method || '',
+                botName: result.meta.botName || '',
+                groupName: result.meta.groupName || '',
+                agent: result.meta.agent || '',
+                title: result.meta.title || '',
+                sourceUrl: ctx.sourceUrl,
+                sourceChatId: ctx.sourceChatId,
+                sourceTitle: ctx.sourceTitle || '',
+                sourceOrigin: ctx.sourceOrigin,
+                ambiguousSource: false,
+                updateSource: true,
+                ...baseline
+              });
+            } else if (hasAnchoredExisting) {
+              tracked = orcaMonitor.trackDispatch({
+                sessionId: sid,
+                requestId: result.meta.requestId || null,
+                method: result.meta.method || '',
+                botName: result.meta.botName || '',
+                groupName: result.meta.groupName || '',
+                agent: result.meta.agent || '',
+                title: result.meta.title || '',
+                sourceUrl: existingEntry.sourceUrl,
+                sourceChatId: existingEntry.sourceChatId,
+                sourceTitle: existingEntry.sourceTitle || '',
+                sourceOrigin: existingEntry.sourceOrigin || 'explicit',
+                ambiguousSource: false,
+                updateSource: false,
+                ...baseline
+              });
+            } else {
+              unresolvedNotice = true;
+              tracked = orcaMonitor.trackDispatch({
+                sessionId: sid,
+                requestId: result.meta.requestId || null,
+                method: result.meta.method || '',
+                botName: result.meta.botName || '',
+                groupName: result.meta.groupName || '',
+                agent: result.meta.agent || '',
+                title: result.meta.title || '',
+                sourceUrl: '',
+                sourceChatId: null,
+                sourceOrigin: 'ambiguous',
+                ambiguousSource: true,
+                ...baseline
+              });
+            }
+
+            const finalAmbiguous = Boolean(tracked?.ambiguousSource || !tracked?.sourceUrl || !tracked?.sourceChatId);
+            orcaMonitor.publishDispatched?.({
+              sessionId: sid,
+              turnId: tracked?.pendingTurn?.turnId || result.meta.requestId || null,
+              title: tracked?.title || result.meta.title || '',
+              dispatchedAt: new Date().toISOString(),
+              sourceUrl: finalAmbiguous ? '' : tracked.sourceUrl,
+              sourceChatId: finalAmbiguous ? null : tracked.sourceChatId,
+              sourceHost: finalAmbiguous ? '' : (ctx.sourceHost || 'gemini.google.com'),
+              sourceOrigin: tracked?.sourceOrigin || ctx.sourceOrigin || 'ambiguous',
+              ambiguousSource: finalAmbiguous
+            });
+          } catch {
+            // Never break send on callback bookkeeping
+          }
+        } else if (ctx.ambiguousSource || !ctx.sourceUrl || !ctx.sourceChatId) {
+          unresolvedNotice = true;
+        }
+
+        const finalText = unresolvedNotice
+          ? `${result.text}\n[Callback Notice] 未收到明确会话 ID（sourceChatId: null, ambiguousSource: true），本次续发不会自动回调到其他网页会话。请在调用时传入 sourceChatId 或保留 [cb:<id>] 锚点。`
+          : result.text;
+        return textResult(finalText);
       })
   );
 }

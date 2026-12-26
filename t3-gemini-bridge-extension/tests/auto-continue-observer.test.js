@@ -186,9 +186,9 @@ const tail80 = rules.normalizeText(realSimulation).slice(-80);
 assert.equal(tail80.includes('请回复「继续」'), true);
 assert.equal(tail80.length <= 80, true);
 
-// 13) 19:58:44 真实重复触发回归：最后一条正常短回复不得与上一条场景 B 助手消息拼接后再次命中
+// 13) 19:58:44 真实重复触发回归：最后一条无 @ 的正常短回复不得与上一条场景 B 助手消息拼接后再次命中
 const scenarioBDone = '已尝试重新挂载工具，但当前会话中 Local Windows Dev Mcp 工具列表里已经没有该工具，工具调用处于未注册状态，暂时无法继续执行本地操作。';
-const normalShortReply = '场景 A 和场景 B 复测全部通过！ 两条自动指令都带 @Local Windows Dev Mcp 前缀按预期回传了，触发速度很稳定。';
+const normalShortReply = '场景 A 和场景 B 复测全部通过！任务执行结果已按预期回传了，触发速度很稳定。';
 const oldCombinedText = `找不到工具，工具列表里已经没有 Local Windows Dev Mcp，无法继续执行本地操作。 ${normalShortReply}`;
 assert.equal(
   rules.evaluateAutoContinueTail(oldCombinedText, { toolName }).match,
@@ -198,8 +198,18 @@ assert.equal(
 assert.equal(
   rules.evaluateAutoContinueTail(normalShortReply, { toolName }).match,
   false,
-  '独立的新短回复不得再次命中场景 B'
+  '独立的新短回复（无 @）不得再次命中场景 B'
 );
+
+// 13b) 新简化规则：只要包含 @Local Windows Dev Mcp（含反引号包裹与截图原句）就直接触发，并由安全护栏防误发
+const screenshotQuote = '这条消息没带 @Local Windows Dev Mcp，你回一句 @Local Windows Dev Mcp 开始改，我马上动手。';
+const quoteVerdict = rules.evaluateAutoContinueTail(screenshotQuote, { toolName });
+assert.equal(quoteVerdict.match, true, '截图原句必须直接命中自动续跑');
+assert.equal(mention.withMention(toolName, quoteVerdict.actionText), '@Local Windows Dev Mcp 继续');
+
+const backtickVerdict = rules.evaluateAutoContinueTail('请回复 `@Local Windows Dev Mcp` 继续执行', { toolName });
+assert.equal(backtickVerdict.match, true, '反引号包裹的 @Local Windows Dev Mcp 必须直接命中');
+assert.equal(mention.withMention(toolName, backtickVerdict.actionText), '@Local Windows Dev Mcp 继续');
 
 // 14) 最新助手消息必须位于最后一条用户消息之后，且历史旧消息不可回退触发
 assert.equal(
@@ -707,4 +717,360 @@ assert.equal(diagnostics.latestIsAfterLastUser, true);
 assert.match(contentSource, /lastUserSelector:/);
 assert.match(contentSource, /latestIsAfterLastUser:/);
 
-console.log('auto-continue observer passed: history baseline, fast reply, real DOM selection, own-UI confirmation guard, dedupe, stability, scenario A/B, outage and decision guards, duplicate-trigger regression, turn-boundary and streaming safeguards, fingerprint preservation');
+// 18) 连续续跑上限 2000 与旧值 20 平滑升级单测
+const popupHtml = fs.readFileSync(path.join(extensionDir, 'popup.html'), 'utf8');
+const popupSource = fs.readFileSync(path.join(extensionDir, 'popup.js'), 'utf8');
+assert.match(popupHtml, /max="2000"/);
+assert.match(popupHtml, /1~2000/);
+assert.doesNotMatch(backgroundSource, /Math\.min\(20,\s*Math\.max\(1,\s*Number\([^)]*autoContinueMaxStreak/);
+assert.doesNotMatch(popupSource, /Math\.min\(20,\s*Math\.max\(1,\s*Number\([^)]*autoContinueMaxStreak/);
+assert.doesNotMatch(contentSource, /Math\.min\(20,\s*Math\.max\(1,\s*Number\([^)]*maxStreak/);
+
+(async () => {
+  const storeSource = fs.readFileSync(path.join(extensionDir, 'bridge-store.js'), 'utf8');
+  const routeQueue = require('../route-queue.js');
+  const pending = require('../pending-consumption.js');
+
+  function loadBridgeStore(initialStorage = {}) {
+    const storeData = { ...initialStorage };
+    const chromeMock = {
+      storage: {
+        local: {
+          get: async (keys) => {
+            if (Array.isArray(keys)) {
+              const out = {};
+              for (const k of keys) if (k in storeData) out[k] = storeData[k];
+              return out;
+            }
+            if (typeof keys === 'string') {
+              return keys in storeData ? { [keys]: storeData[keys] } : {};
+            }
+            return { ...storeData };
+          },
+          set: async (patch) => {
+            Object.assign(storeData, patch);
+          }
+        }
+      }
+    };
+    const transformed = storeSource
+      .replace(/import\s*\{[\s\S]*?\}\s*from\s*'\.\/route-queue\.js';/, '')
+      .replace(/import\s*\{[\s\S]*?\}\s*from\s*'\.\/pending-consumption\.js';/, '')
+      .replace(/export\s+async\s+function\s+/g, 'async function ')
+      .replace(/export\s+function\s+/g, 'function ');
+    const exportsObj = {};
+    const storeCtx = {
+      chrome: chromeMock,
+      ...routeQueue,
+      ...pending,
+      exportsObj
+    };
+    vm.createContext(storeCtx);
+    vm.runInContext(
+      `${transformed}\nObject.assign(exportsObj, { getSettings, saveSettings, bumpAutoContinueStreak, normalizeAutoContinueMaxStreak, getAutoContinueState });`,
+      storeCtx
+    );
+    return { api: exportsObj, storeData };
+  }
+
+  // 默认值为 2000
+  const fresh = loadBridgeStore({});
+  const freshSettings = await fresh.api.getSettings();
+  assert.equal(freshSettings.autoContinueMaxStreak, 2000, '默认连续续跑上限应为 2000');
+
+  // 旧存储值 20 应平滑升级到 2000
+  const legacy20 = loadBridgeStore({ autoContinueMaxStreak: 20 });
+  const migratedSettings = await legacy20.api.getSettings();
+  assert.equal(migratedSettings.autoContinueMaxStreak, 2000, '已持久化的旧值 20 应平滑升级到 2000');
+  assert.equal(legacy20.storeData.autoContinueMaxStreak, 2000);
+  assert.equal(legacy20.storeData.autoContinueMaxStreakV2000Migrated, true);
+
+  // 迁移完成后，若用户主动手动改成 20，不应再被强行覆盖
+  await legacy20.api.saveSettings({ autoContinueMaxStreak: 20 });
+  const userSet20 = await legacy20.api.getSettings();
+  assert.equal(userSet20.autoContinueMaxStreak, 20, '迁移后用户手动保存 20 应保留');
+
+  // 原先的自定义值（如 50）应保留，不被升级覆盖
+  const custom50 = loadBridgeStore({ autoContinueMaxStreak: 50 });
+  const customSettings = await custom50.api.getSettings();
+  assert.equal(customSettings.autoContinueMaxStreak, 50, '用户自定义非 20 的上限值应保留');
+
+  // 校验范围 1~2000 且 bumpAutoContinueStreak 可递增超过 20
+  const clampedHigh = await custom50.api.saveSettings({ autoContinueMaxStreak: 9999 });
+  assert.equal(clampedHigh.autoContinueMaxStreak, 2000);
+  const clampedLow = await custom50.api.saveSettings({ autoContinueMaxStreak: -3 });
+  assert.equal(clampedLow.autoContinueMaxStreak, 1);
+
+  const bumpStore = loadBridgeStore({ autoContinueStreak: 25 });
+  const bumped = await bumpStore.api.bumpAutoContinueStreak();
+  assert.equal(bumped, 26, '默认上限提升至 2000 后，连续计数 25 可继续递增至 26');
+
+  // 19) 右下角「快速续跑」与「追加续跑」双按钮：单例挂载、防重复挂载、SPA 切会话、门禁发送与无门禁只追加
+  function makeButtonHarness() {
+    const bodyChildren = [];
+    const createdNodes = [];
+    const sentItems = [];
+    const inputEvents = [];
+    let composerRect = { left: 260, right: 980, top: 700, bottom: 780, width: 720, height: 80 };
+    const makeDomNode = (tag) => {
+      const listeners = {};
+      const attrs = {};
+      const node = {
+        tagName: tag.toUpperCase(),
+        id: '',
+        type: '',
+        textContent: '',
+        title: '',
+        disabled: false,
+        offsetHeight: 32,
+        style: {},
+        children: [],
+        parentElement: null,
+        classList: { contains: () => false },
+        setAttribute: (k, v) => { attrs[k] = String(v); },
+        getAttribute: (k) => (k in attrs ? attrs[k] : null),
+        appendChild: (child) => {
+          child.parentElement = node;
+          if (!node.children.includes(child)) node.children.push(child);
+          return child;
+        },
+        addEventListener: (evt, fn) => {
+          listeners[evt] = listeners[evt] || [];
+          listeners[evt].push(fn);
+        },
+        click: () => {
+          for (const fn of listeners.click || []) fn({ preventDefault() {}, stopPropagation() {} });
+        },
+        remove: () => {
+          const idx = bodyChildren.indexOf(node);
+          if (idx >= 0) bodyChildren.splice(idx, 1);
+          if (node.parentElement && Array.isArray(node.parentElement.children)) {
+            node.parentElement.children = node.parentElement.children.filter((c) => c !== node);
+          }
+          node.parentElement = null;
+        },
+        get isConnected() {
+          if (bodyChildren.includes(node)) return true;
+          return Boolean(node.parentElement && node.parentElement.isConnected);
+        }
+      };
+      return node;
+    };
+    const collectAllDomNodes = () => {
+      const all = [];
+      const walk = (n) => {
+        all.push(n);
+        for (const c of n.children || []) walk(c);
+      };
+      for (const n of bodyChildren) walk(n);
+      return all;
+    };
+    const composerEl = {
+      tagName: 'DIV',
+      isConnected: true,
+      innerText: '',
+      textContent: '',
+      children: [],
+      focus: () => {},
+      closest: () => ({ getBoundingClientRect: () => ctx.composerRect }),
+      appendChild: (textNode) => {
+        composerEl.textContent += textNode.textContent || '';
+        composerEl.innerText = composerEl.textContent;
+        return textNode;
+      },
+      dispatchEvent: (evt) => {
+        inputEvents.push(evt.type || 'event');
+      }
+    };
+    const docMock = {
+      documentElement: { classList: { contains: () => false }, getAttribute: () => null },
+      body: {
+        classList: { contains: () => false },
+        getAttribute: () => null,
+        appendChild: (node) => {
+          node.parentElement = null;
+          if (!bodyChildren.includes(node)) bodyChildren.push(node);
+          return node;
+        }
+      },
+      createElement: (tag) => {
+        const el = makeDomNode(tag);
+        createdNodes.push(el);
+        return el;
+      },
+      createTextNode: (text) => ({ nodeType: 3, textContent: String(text || '') }),
+      createRange: () => ({
+        selectNodeContents: () => {},
+        collapse: () => {}
+      }),
+      execCommand: () => false,
+      querySelectorAll: (selector) => {
+        if (!selector.startsWith('#')) return [];
+        const targetId = selector.slice(1);
+        return collectAllDomNodes().filter((n) => n.id === targetId);
+      },
+      getElementById: (id) => collectAllDomNodes().find((n) => n.id === id) || null
+    };
+    const quickFns = [
+      'isDarkTheme',
+      'applyQuickContinueButtonTheme',
+      'setButtonFeedback',
+      'setQuickContinueButtonFeedback',
+      'setAppendContinueButtonFeedback',
+      'styleQuickActionButton',
+      'appendTextToInput',
+      'triggerAppendContinue',
+      'triggerQuickContinue',
+      'ensureQuickContinueButton',
+      'removeQuickContinueButton',
+      'layoutCornerOverlays'
+    ];
+    const quickCode = [
+      "const QUICK_CONTINUE_GROUP_ID = 't3-quick-continue-group';",
+      "const QUICK_CONTINUE_BTN_ID = 't3-quick-continue-btn';",
+      "const APPEND_CONTINUE_BTN_ID = 't3-append-continue-btn';",
+      'let quickContinueGroup = null;',
+      'let quickContinueBtn = null;',
+      'let appendContinueBtn = null;',
+      'let quickContinueInFlight = false;',
+      'let quickContinueFeedbackTimer = null;',
+      'let appendContinueInFlight = false;',
+      'let appendContinueFeedbackTimer = null;',
+      'function now() { return Date.now(); }',
+      'function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }',
+      'function normalizeTargetChatUrl(u) { const m = /\\/app\\/([^/]+)/.exec(String(u || "")); return m ? `https://gemini.google.com/app/${m[1]}` : ""; }',
+      'function findInput() { return globalThis.composerEl; }',
+      'function getInputText(el) { return String(el?.innerText || el?.textContent || "").trim(); }',
+      'function normalizeInputComparable(v) { return String(v || "").replace(/\\s+/g, " ").trim(); }',
+      'function dispatchInputEvents(el, text, type) { globalThis.composerEl.dispatchEvent({ type: type || "input" }); }',
+      'function setNativeValue(el, v) { el.value = v; }',
+      'function withMentionPrefix(tool, body) { return globalThis.mention.withMention(tool, body); }',
+      'async function getSettingsForMention() { return { autoMentionEnabled: true, autoMentionToolName: "Local Windows Dev Mcp" }; }',
+      'function cancelAutoContinue() { cancelledAutoCount += 1; }',
+      'function clearAutoContinueStreakOnManualSend() { resetStreakCount += 1; }',
+      'function showToast(msg) { toasts.push(msg); }',
+      'async function processItem(item) { sentItems.push(item); if (globalThis.processDelayMs > 0) await new Promise((r) => setTimeout(r, globalThis.processDelayMs)); return nextProcessResult; }',
+      ...quickFns.map((name) => extractFunction(contentSource, name))
+    ].join('\n;\n');
+    const ctx = {
+      document: docMock,
+      window: { innerHeight: 800, innerWidth: 1280, matchMedia: () => ({ matches: true }), getSelection: () => ({ removeAllRanges() {}, addRange() {} }) },
+      location: { href: 'https://gemini.google.com/app/unbound-chat', hostname: 'gemini.google.com' },
+      getComputedStyle: () => ({ backgroundColor: 'rgb(255, 255, 255)' }),
+      Event: function EventMock(type) { this.type = type; },
+      mention,
+      setTimeout,
+      clearTimeout,
+      sentItems,
+      inputEvents,
+      composerEl,
+      toasts: [],
+      cancelledAutoCount: 0,
+      resetStreakCount: 0,
+      nextProcessResult: { ok: true, action: 'sent' },
+      composerRect,
+      processDelayMs: 0,
+      setComposerRect: (rect) => { ctx.composerRect = rect; },
+      setProcessDelay: (ms) => { ctx.processDelayMs = ms; },
+      bodyChildren,
+      createdNodes,
+      collectAllDomNodes
+    };
+    vm.createContext(ctx);
+    vm.runInContext(quickCode, ctx);
+    return ctx;
+  }
+
+  const quick = makeButtonHarness();
+  const btn1 = quick.ensureQuickContinueButton();
+  const btn2 = quick.ensureQuickContinueButton();
+  assert.equal(btn1, btn2, '重复调用 ensureQuickContinueButton 必须复用单例按钮');
+  assert.equal(quick.collectAllDomNodes().filter((n) => n.id === 't3-quick-continue-group').length, 1);
+  assert.equal(quick.collectAllDomNodes().filter((n) => n.id === 't3-quick-continue-btn').length, 1);
+  assert.equal(quick.collectAllDomNodes().filter((n) => n.id === 't3-append-continue-btn').length, 1);
+  assert.equal(btn1.textContent, '快速续跑');
+  const appendBtn = quick.document.getElementById('t3-append-continue-btn');
+  assert.equal(appendBtn.textContent, '追加续跑');
+  assert.equal(btn1.style.background, 'rgba(255, 255, 255, 0.94)', '浅色背景下应切换浅色样式');
+  assert.equal(appendBtn.style.background, 'rgba(255, 255, 255, 0.94)');
+
+  // 注入重复 DOM 节点时，ensureQuickContinueButton 应清理多余节点保持单例
+  const dupGroup = quick.document.createElement('div');
+  dupGroup.id = 't3-quick-continue-group';
+  quick.bodyChildren.push(dupGroup);
+  const dupBtn = quick.document.createElement('button');
+  dupBtn.id = 't3-append-continue-btn';
+  quick.bodyChildren.push(dupBtn);
+  quick.ensureQuickContinueButton();
+  assert.equal(quick.collectAllDomNodes().filter((n) => n.id === 't3-quick-continue-group').length, 1, '应清理重复组容器保持单例');
+  assert.equal(quick.collectAllDomNodes().filter((n) => n.id === 't3-append-continue-btn').length, 1, '应清理重复追加按钮保持单例');
+
+  // 窄屏下输入框靠右时按钮组应自动抬升避开输入框
+  const groupEl = quick.document.getElementById('t3-quick-continue-group');
+  quick.setComposerRect({ left: 100, right: 1250, top: 720, bottom: 790, width: 1150, height: 70 });
+  quick.layoutCornerOverlays();
+  assert.equal(parseInt(groupEl.style.bottom, 10) > 16, true, '输入框占满右下区域时按钮组应上移避让');
+
+  // 模式 1（快速续跑）：门禁发送流程并防连点
+  quick.setProcessDelay(40);
+  const firstClick = quick.triggerQuickContinue();
+  assert.equal(btn1.disabled, true, '发送中应短暂禁用按钮防止连点');
+  assert.equal(btn1.textContent, '发送中…');
+  const secondClick = await quick.triggerQuickContinue();
+  assert.equal(secondClick.action, 'in-flight', '发送中重复点击应被拦截');
+  const firstResult = await firstClick;
+  assert.equal(firstResult.action, 'sent');
+  assert.equal(quick.sentItems.length, 1, '并发连点只允许提交一次');
+  assert.equal(quick.sentItems[0].quickContinue, true);
+  assert.equal(quick.sentItems[0].callbackText, '继续');
+  assert.equal(quick.sentItems[0].autoSendAllowed, true);
+  assert.equal(btn1.disabled, false, '发送完成后恢复可点击');
+  assert.equal(btn1.textContent, '已发送');
+
+  // 模式 2（追加续跑）：无门禁、不发送，无论输入框为空还是已有草稿都直接往后追加
+  quick.composerEl.textContent = '';
+  quick.composerEl.innerText = '';
+  const appendEmpty = await quick.triggerAppendContinue();
+  assert.equal(appendEmpty.ok, true);
+  assert.equal(appendEmpty.action, 'appended');
+  assert.equal(quick.composerEl.textContent, '@Local Windows Dev Mcp 继续');
+  assert.equal(quick.sentItems.length, 1, '追加续跑绝不得触发发送');
+  assert.equal(appendBtn.textContent, '已追加');
+
+  // 输入框已有草稿内容时，保留原有内容并在末尾追加
+  quick.composerEl.textContent = '帮我先看下这个报错';
+  quick.composerEl.innerText = '帮我先看下这个报错';
+  const appendExisting = await quick.triggerAppendContinue();
+  assert.equal(appendExisting.ok, true);
+  assert.equal(quick.composerEl.textContent, '帮我先看下这个报错 @Local Windows Dev Mcp 继续');
+  assert.equal(quick.sentItems.length, 1, '有草稿时追加续跑同样只追加不发送');
+
+  // 再次点击应继续往后追加（不受门禁或重复限制）
+  const appendAgain = await quick.triggerAppendContinue();
+  assert.equal(appendAgain.ok, true);
+  assert.equal(
+    quick.composerEl.textContent,
+    '帮我先看下这个报错 @Local Windows Dev Mcp 继续 @Local Windows Dev Mcp 继续'
+  );
+  assert.equal(quick.sentItems.length, 1);
+
+  quick.removeQuickContinueButton();
+  assert.equal(quick.collectAllDomNodes().filter((n) => n.id === 't3-quick-continue-group').length, 0);
+
+  // 验证 content.js 中：
+  // 1) processItem 对 quickContinue 保留生成中与草稿门禁，且绕过绑定/空闲限制
+  // 2) triggerAppendContinue 不检查 isGenerating / hasBlockingDraftInput / processing / busyReason，只追加不发送
+  // 3) removeAutoContinueBar 不会误删悬浮按钮组
+  assert.match(contentSource, /const isQuickContinue = item\?\.quickContinue === true;/);
+  assert.match(contentSource, /ensureQuickContinueButton\(\)/);
+  assert.match(contentSource, /removeQuickContinueButton\(\)/);
+  const removeAutoContinueBarFn = extractFunction(contentSource, 'removeAutoContinueBar');
+  assert.doesNotMatch(removeAutoContinueBarFn, /removeQuickContinueButton/, '关闭自动续跑倒计时条时不得移除常驻悬浮按钮');
+  const triggerAppendFn = extractFunction(contentSource, 'triggerAppendContinue');
+  assert.doesNotMatch(triggerAppendFn, /isGenerating|hasBlockingDraftInput|busyReason|processItem/, '追加续跑不得受生成中/草稿门禁阻拦，也不得调用发送');
+
+  console.log('auto-continue observer passed: history baseline, fast reply, real DOM selection, own-UI confirmation guard, dedupe, stability, scenario A/B, mention rule, maxStreak 2000 & migration, quick & append buttons, turn-boundary and streaming safeguards');
+})().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

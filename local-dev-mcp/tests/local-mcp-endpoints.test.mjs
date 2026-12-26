@@ -58,16 +58,29 @@ const cloudT3Tools = [
   't3_thread_send',
   't3_thread_show'
 ];
+const cloudOrcaTools = [
+  'orca_status',
+  'orca_handoff_start',
+  'orca_session_list',
+  'orca_session_show',
+  'orca_session_send'
+];
 
 assert.deepEqual(localTools, expectedLocalT3, '/local/mcp 只暴露 T3 agent 回推工具 t3_reply_web');
 for (const name of cloudT3Tools) {
   assert.ok(publicTools.includes(name), `云端网页端仍应通过 /mcp 使用 ${name}`);
   assert.ok(!localTools.includes(name), `公网编排工具 ${name} 不应出现在 /local/mcp`);
 }
+for (const name of cloudOrcaTools) {
+  assert.ok(publicTools.includes(name), `云端网页端应通过 /mcp 使用 ${name}`);
+  assert.ok(!localTools.includes(name), `公网 Orca 编排工具 ${name} 不应出现在 /local/mcp`);
+}
 assert.ok(publicTools.includes('read_file') && publicTools.includes('magpie_call_tool'), '公共端点仍保留开发与 Magpie 代理工具');
+assert.ok(publicTools.includes('send_reminder_email'), '公共端点暴露 send_reminder_email 工具');
+assert.ok(!localTools.includes('send_reminder_email'), 'send_reminder_email 不应出现在 /local/mcp');
 assert.ok(!publicTools.includes('t3_reply_web'), 't3_reply_web 仅给本机 AI 使用，不应暴露在公网 /mcp');
 assert.ok(!publicTools.some((name) => /delete|archive/i.test(name)), '不得暴露任何 delete / archive 工具');
-assert.equal(publicTools.length, 25, '公共端点保留云端 Gemini 使用的 25 个工具（新增 done 与 rename）');
+assert.equal(publicTools.length, 31, '公共端点保留云端 Gemini 使用的 31 个工具（含 6 个 t3_* 与 5 个 orca_*）');
 assert.equal(localTools.length, 1, '本机端点仅暴露一个回推工具');
 
 // 回归：拆分入口后 t3_thread_list / t3_handoff_start 的闭包仍须拿到 allowedRoots，
@@ -112,4 +125,4 @@ assert.ok(
 );
 
 fs.rmSync(tempRoot, { recursive: true, force: true });
-console.log('local mcp endpoint tests passed: /local/mcp exposes only t3_reply_web, public endpoint exposes 23 cloud Gemini tools');
+console.log('local mcp endpoint tests passed: /local/mcp exposes only t3_reply_web, public endpoint exposes 31 cloud Gemini tools');

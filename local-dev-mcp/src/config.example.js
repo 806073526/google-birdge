@@ -146,6 +146,14 @@ export function loadConfig(configOverrides = null) {
     t3Home: path.join(homeDir, '.t3'),
     t3ServerOrigin: 'http://127.0.0.1:3773',
 
+    // 本地 Orca 桌面端 CLI 与 Runtime RPC 配置（按实际安装位置修改）
+    orcaExePath: path.join(homeDir, 'AppData', 'Local', 'Programs', 'Orca', 'resources', 'bin', 'orca.exe'),
+    orcaRuntimeFile: path.join(homeDir, 'AppData', 'Roaming', 'Orca', 'orca-runtime.json'),
+    orcaNotifyEnabled: true,
+    orcaPollIntervalMs: 5000,
+    orcaWaitTimeoutSeconds: 60,
+    orcaMaxWaitMs: 1800000,
+
     // T3 任务完成/等待/失败邮件通知配置（建议在 data/config.json 中填写账号与授权码）
     t3NotifyTo: null,
     t3EmailNotifyEnabled: false,
@@ -198,6 +206,10 @@ export function loadConfig(configOverrides = null) {
     t3McpRunsFile: path.join(DATA_DIR, 't3-mcp-runs.json'),
     t3StateFile: path.join(DATA_DIR, 't3-notifications.json'),
     t3EventsFile: path.join(DATA_DIR, 't3-events.json'),
+    orcaExePath: process.env.ORCA_EXE_PATH || saved.orcaExePath,
+    orcaRuntimeFile: process.env.ORCA_RUNTIME_FILE || saved.orcaRuntimeFile,
+    orcaNotifyEnabled: saved.orcaNotifyEnabled !== false,
+    orcaDataDir: DATA_DIR,
     allowedRoots
   };
 }

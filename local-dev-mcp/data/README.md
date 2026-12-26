@@ -49,4 +49,5 @@ Copy-Item .\config.example.json .\config.json
 - **`t3-mcp-runs.json`**：通过 MCP 工具（`t3_handoff_start` / `t3_thread_send`）发起或追踪的 T3 线程运行记录，用于区分 MCP 触发轮次与桌面端手动操作。
 - **`t3-notifications.json`**：T3 状态监控器的追踪与通知去重状态（记录已发送回调/邮件的 `(threadId, runId/ordinal)`）。
 - **`t3-events.json`**：本地 SSE 推送事件缓存，供浏览器扩展断线重连后补发最近状态事件。
+- **`orca-notifications.json` / `orca-events.json`**：Orca 任务监控器的追踪去重状态与本地 SSE 推送事件缓存。
 - **`checkpoints/`**：`write_file` / `edit_file` / `fastctx__replace` 修改白名单代码文件前自动保存的 `.bak` 回滚快照及 `index.json` 索引。**含用户工作区代码快照，禁止提交。**

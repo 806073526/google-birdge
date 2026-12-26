@@ -3,8 +3,44 @@ import net from 'node:net';
 import os from 'node:os';
 import crypto from 'node:crypto';
 
+const SIMPLE_EMAIL_RE = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
+
+export function isValidEmailAddress(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 254) return false;
+  if (/[\r\n\s<>,"';]/.test(trimmed)) return false;
+  return SIMPLE_EMAIL_RE.test(trimmed);
+}
+
+export function redactSmtpSecrets(text, configOrSecrets = null) {
+  let out = String(text ?? '');
+  if (!out) return out;
+  const candidates = new Set();
+  const addSecret = (val) => {
+    if (typeof val === 'string' && val.length > 0) {
+      candidates.add(val);
+      const b64 = Buffer.from(val, 'utf8').toString('base64');
+      if (b64.length >= 4) candidates.add(b64);
+    }
+  };
+  if (typeof configOrSecrets === 'string') {
+    addSecret(configOrSecrets);
+  } else if (Array.isArray(configOrSecrets)) {
+    for (const item of configOrSecrets) addSecret(item);
+  } else if (configOrSecrets && typeof configOrSecrets === 'object') {
+    addSecret(configOrSecrets.smtp?.password);
+    addSecret(configOrSecrets.smtpPassword);
+  }
+  for (const secret of candidates) {
+    out = out.split(secret).join('[REDACTED]');
+  }
+  return out;
+}
+
 function encodeHeaderUtf8(value) {
-  return `=?UTF-8?B?${Buffer.from(String(value), 'utf8').toString('base64')}?=`;
+  const safe = String(value ?? '').replace(/[\r\n]+/g, ' ').trim();
+  return `=?UTF-8?B?${Buffer.from(safe, 'utf8').toString('base64')}?=`;
 }
 
 function encodeAddress(address, displayName) {
@@ -182,7 +218,8 @@ async function sendSmtpMail({ host, port, secure, user, password, fromName, from
     socket.write('DATA\r\n');
     await expect([354], 'DATA');
 
-    const message = buildMimeMessage({ from, fromName, to, subject, text, messageId });
+    const resolvedMessageId = messageId || generateMessageId(from);
+    const message = buildMimeMessage({ from, fromName, to, subject, text, messageId: resolvedMessageId });
     const dotStuffed = message.replace(/^\./gm, '..');
     socket.write(dotStuffed);
     socket.write('\r\n.\r\n');
@@ -194,30 +231,40 @@ async function sendSmtpMail({ host, port, secure, user, password, fromName, from
     socket.on('error', () => {});
     socket.end();
     socket.destroy();
-    return { ok: true, host, port, secure: Boolean(secure), to };
+    return { ok: true, host, port, secure: Boolean(secure), from, to, messageId: resolvedMessageId };
   } catch (err) {
     try {
       conn.destroy();
     } catch {
       // ignore
     }
-    throw err;
+    throw new Error(redactSmtpSecrets(err?.message || String(err), password));
   }
 }
 
 export async function sendMail(config, { to, subject, text, messageId = null }) {
-  const smtp = config.smtp || {};
-  const host = smtp.host || 'smtp.qq.com';
-  const user = smtp.user || config.smtpUser;
-  const password = smtp.password || config.smtpPassword;
-  const from = smtp.from || user;
-  const fromName = smtp.fromName || 'zhengjianhua';
+  const smtp = config?.smtp || {};
+  const host = String(smtp.host || 'smtp.qq.com').trim();
+  const user = String(smtp.user || config?.smtpUser || '').trim();
+  const password = smtp.password || config?.smtpPassword || '';
+  const from = String(smtp.from || user).trim();
+  const fromName = String(smtp.fromName || 'zhengjianhua').replace(/[\r\n]+/g, ' ').trim();
+  const cleanTo = typeof to === 'string' ? to.trim() : '';
+  const cleanSubject = String(subject ?? '').replace(/[\r\n]+/g, ' ').trim();
   if (!host || !user || !password) {
-    throw new Error('SMTP is not configured (host, user and password are required).');
+    throw new Error('SMTP is not configured in data/config.json (smtp.host, smtp.user, and smtp.password are required).');
   }
-  if (!to || typeof to !== 'string') {
-    throw new Error('Mail recipient is required.');
+  if (!isValidEmailAddress(from)) {
+    throw new Error('SMTP sender address is invalid.');
   }
+  if (!isValidEmailAddress(cleanTo)) {
+    throw new Error('Mail recipient must be a valid email address.');
+  }
+  if (!cleanSubject) {
+    throw new Error('Mail subject is required.');
+  }
+
+  const resolvedMessageId = messageId || generateMessageId(from);
 
   if (smtp.port && smtp.secure !== undefined) {
     try {
@@ -229,29 +276,36 @@ export async function sendMail(config, { to, subject, text, messageId = null }) 
         password,
         fromName,
         from,
-        to,
-        subject,
+        to: cleanTo,
+        subject: cleanSubject,
         text,
-        messageId
+        messageId: resolvedMessageId
       });
     } catch (err) {
       if (smtp.fallbackPort) {
-        const fallback = await sendSmtpMail({
-          host,
-          port: smtp.fallbackPort,
-          secure: Boolean(smtp.fallbackSecure),
-          user,
-          password,
-          fromName,
-          from,
-          to,
-          subject,
-          text,
-          messageId
-        });
-        return { ...fallback, fallbackFromError: err.message };
+        try {
+          const fallback = await sendSmtpMail({
+            host,
+            port: smtp.fallbackPort,
+            secure: Boolean(smtp.fallbackSecure),
+            user,
+            password,
+            fromName,
+            from,
+            to: cleanTo,
+            subject: cleanSubject,
+            text,
+            messageId: resolvedMessageId
+          });
+          return {
+            ...fallback,
+            fallbackFromError: redactSmtpSecrets(err?.message || String(err), password)
+          };
+        } catch (fallbackErr) {
+          throw new Error(redactSmtpSecrets(fallbackErr?.message || String(fallbackErr), password));
+        }
       }
-      throw err;
+      throw new Error(redactSmtpSecrets(err?.message || String(err), password));
     }
   }
 
@@ -269,14 +323,14 @@ export async function sendMail(config, { to, subject, text, messageId = null }) 
         password,
         fromName,
         from,
-        to,
-        subject,
+        to: cleanTo,
+        subject: cleanSubject,
         text,
-        messageId
+        messageId: resolvedMessageId
       });
     } catch (err) {
       lastError = err;
     }
   }
-  throw lastError || new Error('SMTP send failed.');
+  throw new Error(redactSmtpSecrets(lastError?.message || 'SMTP send failed.', password));
 }

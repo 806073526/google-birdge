@@ -130,19 +130,19 @@
     </div>
     <div id="counts" class="counts"></div>
 
-    <h2>步数/工具上限自动续跑</h2>
+    <h2>自动续跑</h2>
     <label class="row" style="align-items:center; gap:8px; margin-bottom:6px">
       <input id="autoContinueEnabled" type="checkbox" />
-      <span style="display:inline; margin:0; color:#e2e8f0">命中工具/步数上限自动回复“继续”</span>
+      <span style="display:inline; margin:0; color:#e2e8f0">命中 @工具名 或步数上限时自动续发</span>
     </label>
     <div class="row">
       <label class="grow" style="margin:0">
-        <span>连续自动续跑上限（次，1~20）</span>
-        <input id="autoContinueMaxStreak" type="number" min="1" max="20" step="1" />
+        <span>连续自动续跑上限（次，1~2000）</span>
+        <input id="autoContinueMaxStreak" type="number" min="1" max="2000" step="1" />
       </label>
       <button id="btnResetAutoContinue" type="button" style="margin-top:18px">重置续跑计数</button>
     </div>
-    <div class="muted" style="margin-top:6px">当前连续自动续跑：<span id="autoContinueStreak">0</span> / <span id="autoContinueMaxDisplay">5</span></div>
+    <div class="muted" style="margin-top:6px">当前连续自动续跑：<span id="autoContinueStreak">0</span> / <span id="autoContinueMaxDisplay">2000</span></div>
     <div id="autoContinueDiag" class="muted" style="margin-top:2px">最近检测：暂无</div>
     <div id="autoContinueLast" class="muted" style="margin-top:2px"></div>
 

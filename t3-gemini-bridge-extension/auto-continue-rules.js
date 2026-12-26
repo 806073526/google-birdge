@@ -11,9 +11,14 @@
 
   function normalizeText(value) {
     return String(value ?? '')
+      .replace(/[\uFEFF\u200B-\u200F\u2060-\u206F]/g, '')
       .replace(/\u00a0/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
+  }
+
+  function escapeRegExp(value) {
+    return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }
 
   function extractTail(text, maxChars = TAIL_CHARS) {
@@ -53,6 +58,26 @@
 
   function compactKey(value) {
     return normalizeText(value).toLowerCase().replace(/[\s_-]+/g, '');
+  }
+
+  function hasAtToolMention(text, toolName) {
+    const normalized = normalizeText(text);
+    if (!normalized) return false;
+    const candidates = ['Local Windows Dev Mcp', toolName];
+    const seen = new Set();
+    for (const rawCandidate of candidates) {
+      const cleanName = normalizeText(rawCandidate).replace(/^@+/, '').trim();
+      if (!cleanName) continue;
+      const key = cleanName.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const tokens = cleanName.split(/\s+/).filter(Boolean);
+      if (tokens.length === 0) continue;
+      const body = tokens.map(escapeRegExp).join('\\s+');
+      const pattern = new RegExp(`@\\s*${body}(?=$|[^A-Za-z0-9_])`, 'i');
+      if (pattern.test(normalized)) return true;
+    }
+    return false;
   }
 
   function hasToolIdentity(text, toolName) {
@@ -129,10 +154,10 @@
   function evaluateAutoContinueTail(text, options = {}) {
     const normalized = normalizeText(text);
     const tail = extractTail(normalized, TAIL_CHARS);
-    if (!tail) {
+    if (!normalized) {
       return { match: false, reason: 'empty', rule: '', scenario: '', actionText: '', tail };
     }
-    if (hasProtocolMarker(tail)) {
+    if (hasProtocolMarker(normalized)) {
       return {
         match: true,
         reason: 'protocol-marker',
@@ -142,15 +167,21 @@
         tail
       };
     }
+    const toolName = options.toolName || options.autoMentionToolName || '';
+    if (hasAtToolMention(normalized, toolName)) {
+      return {
+        match: true,
+        reason: 'mention-tool',
+        rule: 'mention-tool',
+        scenario: 'mention',
+        actionText: CONTINUE_ACTION,
+        tail
+      };
+    }
     if (hasDecisionQuestion(tail)) {
       return { match: false, reason: 'decision-question', rule: '', scenario: '', actionText: '', tail };
     }
-    const toolName = options.toolName || options.autoMentionToolName || '';
-    // 末尾直接给出“带一下 @工具名 触发”这类重新挂载提示时，也算脱绑信号。
-    // 注意不能只看裸 @工具名：像“两条自动指令都带 @Local Windows Dev Mcp 前缀”这种汇报句不得误触发。
-    const mentionReattachPrompt = /(?:带一下|带上|重新挂载|挂载)\s*@?\s*(?:Local Windows Dev Mcp|本机开发\s*MCP|custom_mcp)/i.test(tail)
-      || /(?:下一句|下一条|再次|重新).{0,16}(?:@|带|挂载)/.test(tail);
-    if (hasToolIdentity(tail, toolName) && (hasToolDetachmentSignal(tail) || mentionReattachPrompt)) {
+    if (hasToolIdentity(tail, toolName) && hasToolDetachmentSignal(tail)) {
       if (hasServiceOutageSignal(normalized)) {
         return { match: false, reason: 'service-outage-excluded', rule: '', scenario: '', actionText: '', tail };
       }
@@ -220,6 +251,7 @@
     TAIL_CHARS,
     normalizeText,
     extractTail,
+    hasAtToolMention,
     hasProtocolMarker,
     hasDecisionQuestion,
     hasExplicitContinuePrompt,

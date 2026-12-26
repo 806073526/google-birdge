@@ -71,9 +71,13 @@ function describeAutoContinueLast(last) {
   let summary = '';
   let isWarning = false;
   if (action === 'scheduled') {
-    summary = reason.includes('工具脱绑') ? '已触发(工具脱绑重挂)' : '已触发(上限续跑)';
+    if (reason.includes('工具脱绑')) summary = '已触发(工具脱绑重挂)';
+    else if (reason.includes('@工具续发')) summary = '已触发(@工具续发)';
+    else summary = '已触发(上限续跑)';
   } else if (action === 'matched') {
-    summary = reason.includes('工具脱绑') ? '命中(工具脱绑重挂)' : '命中(上限续跑)';
+    if (reason.includes('工具脱绑')) summary = '命中(工具脱绑重挂)';
+    else if (reason.includes('@工具续发')) summary = '命中(@工具续发)';
+    else summary = '命中(上限续跑)';
   } else if (action === 'sent') {
     summary = reason.startsWith('已触发') ? reason.split('：')[0] : '已自动发送「继续」';
   } else if (action === 'filled') {
@@ -181,17 +185,24 @@ function renderEvents(events) {
     els.events.innerHTML = '<div class="muted">暂无事件</div>';
     return;
   }
-  els.events.innerHTML = events.map((event, index) => `
+  els.events.innerHTML = events.map((event, index) => {
+    const isOrca = String(event?.provider || event?.source || '').toLowerCase() === 'orca'
+      || String(event?.threadId || '').startsWith('orca:');
+    const idLabel = isOrca
+      ? `Orca sessionId: ${event.sessionId || String(event.threadId || '').replace(/^orca:/, '')}`
+      : `threadId: ${event.threadId || ''}`;
+    return `
     <div class="event" data-index="${index}" title="点击手动填入当前绑定的 Gemini 页">
       <div class="meta">
         <span>${escapeHtml(event.time || '')}</span>
-        <span>${escapeHtml(String(event.status || '').toUpperCase())}</span>
-        <span>threadId: ${escapeHtml(event.threadId || '')}</span>
+        <span>${isOrca ? '[Orca] ' : ''}${escapeHtml(String(event.status || '').toUpperCase())}</span>
+        <span>${escapeHtml(idLabel)}</span>
       </div>
       <div class="title">${escapeHtml(event.title || '(untitled)')}</div>
       <div class="summary">${escapeHtml(event.summary || '')}</div>
     </div>
-  `).join('');
+  `;
+  }).join('');
 }
 
 function renderPendingCallbacks(list) {
@@ -273,9 +284,9 @@ async function refreshState() {
     renderCounts(state.counts);
     if (els.autoContinueEnabled) els.autoContinueEnabled.checked = settings.autoContinueEnabled !== false;
     if (els.autoContinueMaxStreak && document.activeElement !== els.autoContinueMaxStreak) {
-      els.autoContinueMaxStreak.value = String(Math.min(20, Math.max(1, Number(settings.autoContinueMaxStreak) || 5)));
+      els.autoContinueMaxStreak.value = String(Math.min(2000, Math.max(1, Number(settings.autoContinueMaxStreak) || 2000)));
     }
-    if (els.autoContinueMaxDisplay) els.autoContinueMaxDisplay.textContent = String(Math.min(20, Math.max(1, Number(settings.autoContinueMaxStreak) || 5)));
+    if (els.autoContinueMaxDisplay) els.autoContinueMaxDisplay.textContent = String(Math.min(2000, Math.max(1, Number(settings.autoContinueMaxStreak) || 2000)));
     if (els.autoContinueStreak) els.autoContinueStreak.textContent = String(Number(state.autoContinueStreak) || 0);
     if (els.autoContinueDiag) {
       const diag = describeAutoContinueLast(state.autoContinueLast);
@@ -380,11 +391,11 @@ els.maxAutoPerThread.addEventListener('change', () => {
 els.autoContinueEnabled?.addEventListener('change', () => {
   persistSettings(
     { autoContinueEnabled: els.autoContinueEnabled.checked },
-    els.autoContinueEnabled.checked ? '已开启步数/工具上限自动续跑' : '已关闭步数/工具上限自动续跑'
+    els.autoContinueEnabled.checked ? '已开启自动续跑' : '已关闭自动续跑'
   );
 });
 els.autoContinueMaxStreak?.addEventListener('change', () => {
-  const value = Math.min(20, Math.max(1, Number(els.autoContinueMaxStreak.value) || 5));
+  const value = Math.min(2000, Math.max(1, Number(els.autoContinueMaxStreak.value) || 2000));
   els.autoContinueMaxStreak.value = String(value);
   persistSettings({ autoContinueMaxStreak: value }, `已保存连续自动续跑上限：${value} 次`);
 });

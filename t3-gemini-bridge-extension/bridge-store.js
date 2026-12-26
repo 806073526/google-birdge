@@ -26,6 +26,11 @@ function withPendingWriteLock(task) {
   return next;
 }
 
+const DEFAULT_AUTO_CONTINUE_MAX_STREAK = 2000;
+const MAX_AUTO_CONTINUE_MAX_STREAK = 2000;
+const LEGACY_AUTO_CONTINUE_MAX_STREAK = 20;
+const AUTO_CONTINUE_MIGRATED_KEY = 'autoContinueMaxStreakV2000Migrated';
+
 const DEFAULT_SETTINGS = {
   serverUrl: 'http://127.0.0.1:18080',
   localEventToken: '',
@@ -34,24 +39,55 @@ const DEFAULT_SETTINGS = {
   boundTabId: null,
   boundTabUrl: '',
   autoContinueEnabled: true,
-  autoContinueMaxStreak: 5,
+  autoContinueMaxStreak: DEFAULT_AUTO_CONTINUE_MAX_STREAK,
   autoMentionEnabled: true,
   autoMentionToolName: 'Local Windows Dev Mcp',
   autoAppendChatAnchor: true,
   busyGuardSettings: { ...DEFAULT_BUSY_GUARD_SETTINGS }
 };
 
+export function normalizeAutoContinueMaxStreak(value) {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric === 0) return DEFAULT_AUTO_CONTINUE_MAX_STREAK;
+  return Math.min(MAX_AUTO_CONTINUE_MAX_STREAK, Math.max(1, Math.round(numeric)));
+}
+
 export async function getSettings() {
-  const stored = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
+  const stored = await chrome.storage.local.get([...Object.keys(DEFAULT_SETTINGS), AUTO_CONTINUE_MIGRATED_KEY]);
+  let resolvedMaxStreak = DEFAULT_AUTO_CONTINUE_MAX_STREAK;
+  const hasStoredMaxStreak = stored.autoContinueMaxStreak !== undefined && stored.autoContinueMaxStreak !== null && stored.autoContinueMaxStreak !== '';
+  if (stored[AUTO_CONTINUE_MIGRATED_KEY] !== true) {
+    const migrationPatch = { [AUTO_CONTINUE_MIGRATED_KEY]: true };
+    if (!hasStoredMaxStreak || Number(stored.autoContinueMaxStreak) === LEGACY_AUTO_CONTINUE_MAX_STREAK) {
+      resolvedMaxStreak = DEFAULT_AUTO_CONTINUE_MAX_STREAK;
+      if (hasStoredMaxStreak) {
+        migrationPatch.autoContinueMaxStreak = DEFAULT_AUTO_CONTINUE_MAX_STREAK;
+      }
+    } else {
+      resolvedMaxStreak = normalizeAutoContinueMaxStreak(stored.autoContinueMaxStreak);
+    }
+    try {
+      await chrome.storage.local.set(migrationPatch);
+    } catch {
+      // Ignore storage write failures during read migration.
+    }
+  } else if (hasStoredMaxStreak) {
+    resolvedMaxStreak = normalizeAutoContinueMaxStreak(stored.autoContinueMaxStreak);
+  }
   return {
     ...DEFAULT_SETTINGS,
     ...stored,
+    autoContinueMaxStreak: resolvedMaxStreak,
     busyGuardSettings: normalizeBusyGuardSettings(stored.busyGuardSettings)
   };
 }
 
 export async function saveSettings(patch) {
   const nextPatch = { ...(patch || {}) };
+  if (Object.prototype.hasOwnProperty.call(nextPatch, 'autoContinueMaxStreak')) {
+    nextPatch.autoContinueMaxStreak = normalizeAutoContinueMaxStreak(nextPatch.autoContinueMaxStreak);
+    nextPatch[AUTO_CONTINUE_MIGRATED_KEY] = true;
+  }
   if (nextPatch.busyGuardSettings) {
     nextPatch.busyGuardSettings = normalizeBusyGuardSettings(nextPatch.busyGuardSettings);
   }
@@ -285,7 +321,7 @@ export async function setAutoContinueStreak(streak) {
 
 export async function bumpAutoContinueStreak(maxStreak) {
   const state = await getAutoContinueState();
-  const limit = Math.max(1, Number(maxStreak) || 5);
+  const limit = normalizeAutoContinueMaxStreak(maxStreak);
   const next = Math.min(limit, state.streak + 1);
   await chrome.storage.local.set({ autoContinueStreak: next });
   return next;
@@ -307,10 +343,24 @@ export function buildCallbackText(event) {
   const status = String(event?.status || 'unknown').toUpperCase();
   const title = event?.title || '(untitled)';
   const threadId = event?.threadId || 'unknown';
+  const isOrca = String(event?.provider || event?.source || '').toLowerCase() === 'orca'
+    || String(threadId).startsWith('orca:');
   const sourceChatId = threadId !== 'local-test'
     ? String(event?.sourceChatId || event?.conversationId || '').trim()
     : '';
   const chatRef = sourceChatId ? `, sourceChatId: ${sourceChatId}` : '';
+  if (isOrca) {
+    const rawSessionId = String(event?.sessionId || String(threadId).replace(/^orca:/, '') || 'unknown').trim();
+    let action;
+    if (status === 'WAITING') {
+      action = '正在等待输入，请通过 Local Windows Dev Mcp 调用 orca_session_show 查看最新结果并回复继续推进。';
+    } else if (status === 'FAILED') {
+      action = '执行失败，请通过 Local Windows Dev Mcp 调用 orca_session_show 查看错误信息并决定下一步。';
+    } else {
+      action = '已完成，请通过 Local Windows Dev Mcp 调用 orca_session_show 查看最新结果与变更，并继续推进下一步。';
+    }
+    return `[Orca回调][${status}] 会话「${title}」(sessionId: ${rawSessionId}${chatRef}) ${action}`;
+  }
   let action;
   if (status === 'WAITING') {
     action = '正在等待输入，请通过 Local Windows Dev Mcp 查看最新结果并回复继续推进。';

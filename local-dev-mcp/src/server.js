@@ -7,9 +7,16 @@ import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from '@modelconte
 import { metadataHandler } from '@modelcontextprotocol/sdk/server/auth/handlers/metadata.js';
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
 import { loadConfig } from './config.js';
+import { DEFAULT_GEMINI_WEB_USAGE_FILE } from './gemini-usage-logger.js';
 import { PersistentOAuthProvider } from './oauth-provider.js';
-import { registerDevTools, registerT3Tools, attachT3NotificationMonitor } from './tools.js';
+import {
+  registerDevTools,
+  registerT3Tools,
+  attachT3NotificationMonitor,
+  attachOrcaNotificationMonitor
+} from './tools.js';
 import { T3NotificationMonitor } from './t3-monitor.js';
+import { OrcaNotificationMonitor } from './orca-monitor.js';
 import { auditLog, serverLog } from './audit.js';
 
 const config = loadConfig();
@@ -21,9 +28,15 @@ config.resolveDispatchContext = (argsOrDispatchedAt, sourceUrl, sourceHost) => {
   }
   return resolveDispatchContextWithSubmitQueue(sourceUrl, sourceHost, argsOrDispatchedAt);
 };
+config.peekDispatchContext = (args = {}) => peekDispatchContextWithoutConsuming(args);
+if (!config.geminiWebUsageFile) {
+  config.geminiWebUsageFile = DEFAULT_GEMINI_WEB_USAGE_FILE;
+}
 const oauthProvider = new PersistentOAuthProvider(config);
 const t3Monitor = new T3NotificationMonitor(config);
+const orcaMonitor = new OrcaNotificationMonitor(config);
 attachT3NotificationMonitor(t3Monitor);
+attachOrcaNotificationMonitor(orcaMonitor);
 
 const app = express();
 app.disable('x-powered-by');
@@ -389,6 +402,55 @@ function resolveDispatchContextWithSubmitQueue(arg1, _sourceHostArg, _dispatched
   };
 }
 
+function peekDispatchContextWithoutConsuming(opts = {}) {
+  const now = Date.now();
+  pruneSubmitQueue(now);
+  pruneDispatchContexts();
+
+  const fromExplicitUrl = normalizeGeminiSourceUrl(opts.sourceUrl || '');
+  const fromExplicitChat = normalizeSourceChatId(opts.sourceChatId || '');
+  const fromTag = opts.message ? extractAndStripCallbackTag(opts.message).chatId : '';
+  const resolvedExplicitChatId = (fromExplicitUrl ? (fromExplicitUrl.split('/app/')[1] || '') : '')
+    || fromExplicitChat
+    || fromTag;
+  const explicitUrl = fromExplicitUrl
+    || (resolvedExplicitChatId ? `https://gemini.google.com/app/${encodeURIComponent(resolvedExplicitChatId)}` : '');
+
+  if (explicitUrl) {
+    return {
+      sourceUrl: explicitUrl,
+      sourceChatId: resolvedExplicitChatId || explicitUrl.split('/app/')[1] || '',
+      sourceTitle: String(opts.sourceTitle || '') || lookupRecentSourceTitle(explicitUrl),
+      sourceHost: String(opts.sourceHost || 'gemini.google.com'),
+      sourceOrigin: 'explicit'
+    };
+  }
+
+  const pending = submitQueue.filter((item) => !item.consumedAt);
+  if (pending.length > 0) {
+    const distinctUrls = new Set(pending.map((item) => item.sourceUrl).filter(Boolean));
+    if (distinctUrls.size === 1) {
+      const candidate = pending[pending.length - 1];
+      return {
+        sourceUrl: candidate.sourceUrl,
+        sourceChatId: candidate.sourceChatId,
+        sourceTitle: candidate.sourceTitle || lookupRecentSourceTitle(candidate.sourceUrl),
+        sourceHost: candidate.sourceHost || 'gemini.google.com',
+        sourceOrigin: 'submit-queue'
+      };
+    }
+  }
+
+  const hinted = consumeDispatchContextHint('', '', now);
+  if (hinted?.sourceChatId) {
+    return {
+      ...hinted,
+      sourceOrigin: 'context-hint'
+    };
+  }
+  return { sourceUrl: '', sourceChatId: '', sourceTitle: '', sourceHost: '', sourceOrigin: 'none' };
+}
+
 function writeLocalSseEvent(res, event) {
   res.write(`id: ${event.eventId}\nevent: t3-event\ndata: ${JSON.stringify(event)}\n\n`);
 }
@@ -403,10 +465,7 @@ function broadcastLocalSseEvent(eventName, payload) {
   }
 }
 
-t3Monitor.setEventSink((event) => {
-  broadcastLocalSseEvent('t3-event', event);
-});
-t3Monitor.setDispatchSink((payload) => {
+function handleMonitorDispatched(payload) {
   const fallbackContext = payload?.ambiguousSource
     ? { sourceUrl: '', sourceChatId: '', sourceTitle: '', sourceHost: '' }
     : consumeDispatchContextHint(payload?.sourceUrl, payload?.sourceHost, payload?.dispatchedAt);
@@ -428,7 +487,25 @@ t3Monitor.setDispatchSink((payload) => {
     ...(payload?.ambiguousSource ? { ambiguousSource: true } : {}),
     ...(payload?.sourceOrigin ? { sourceOrigin: payload.sourceOrigin } : {})
   });
+}
+
+function getCombinedRecentEvents() {
+  const combined = [
+    ...t3Monitor.getRecentEvents(),
+    ...orcaMonitor.getRecentEvents()
+  ];
+  combined.sort((a, b) => String(a?.time || '').localeCompare(String(b?.time || '')));
+  return combined.slice(-30);
+}
+
+t3Monitor.setEventSink((event) => {
+  broadcastLocalSseEvent('t3-event', event);
 });
+t3Monitor.setDispatchSink(handleMonitorDispatched);
+orcaMonitor.setEventSink((event) => {
+  broadcastLocalSseEvent('t3-event', event);
+});
+orcaMonitor.setDispatchSink(handleMonitorDispatched);
 
 const localEventHeartbeat = setInterval(() => {
   for (const res of localEventClients) {
@@ -520,7 +597,7 @@ app.get('/local/t3-events', (req, res) => {
   res.write('retry: 3000\n\n');
   res.write(`event: connected\ndata: ${JSON.stringify({
     connectedAt: new Date().toISOString(),
-    recentCount: t3Monitor.getRecentEvents().length
+    recentCount: getCombinedRecentEvents().length
   })}\n\n`);
   localEventClients.add(res);
   const cleanup = () => {
@@ -531,7 +608,7 @@ app.get('/local/t3-events', (req, res) => {
 });
 
 app.get('/local/t3-events/recent', (_req, res) => {
-  res.status(200).json({ ok: true, events: t3Monitor.getRecentEvents() });
+  res.status(200).json({ ok: true, events: getCombinedRecentEvents() });
 });
 
 app.post('/local/t3-events/test', (_req, res) => {
@@ -686,6 +763,23 @@ app.get('/local/t3-events/debug-state', async (req, res) => {
       ordinal: item.ordinal ?? null,
       updatedAt: item.updatedAt || item.trackedAt || ''
     }));
+  const trackedOrcaEntries = Object.values(orcaMonitor.state?.tracked || {})
+    .filter((item) => item && typeof item === 'object')
+    .sort((a, b) => Date.parse(String(b.updatedAt || b.trackedAt || 0)) - Date.parse(String(a.updatedAt || a.trackedAt || 0)))
+    .slice(0, 10)
+    .map((item) => ({
+      sessionId: item.sessionId || '',
+      title: item.title || '',
+      botName: item.botName || '',
+      groupName: item.groupName || '',
+      sourceUrl: item.sourceUrl || '',
+      sourceChatId: item.sourceChatId ?? null,
+      sourceOrigin: item.sourceOrigin || 'ambiguous',
+      ambiguousSource: Boolean(item.ambiguousSource),
+      pendingTurnId: item.pendingTurn?.turnId || null,
+      lastNotifiedTurnId: item.lastNotifiedTurnId || null,
+      updatedAt: item.updatedAt || item.trackedAt || ''
+    }));
   res.status(200).json({
     ok: true,
     sseClients: localEventClients.size,
@@ -730,6 +824,7 @@ app.get('/local/t3-events/debug-state', async (req, res) => {
       }))
     },
     recentTrackedThreads: trackedEntries,
+    recentTrackedOrcaSessions: trackedOrcaEntries,
     state: latestExtensionDebugState
   });
 });
@@ -962,11 +1057,23 @@ app.listen(config.port, config.host, () => {
       serverLog('error', 'Failed to start T3 notification monitor', { error: err?.message || String(err) });
     }
   }
+  if (config.orcaNotifyEnabled !== false) {
+    try {
+      orcaMonitor.start();
+    } catch (err) {
+      serverLog('error', 'Failed to start Orca notification monitor', { error: err?.message || String(err) });
+    }
+  }
 });
 
 function shutdown() {
   try {
     t3Monitor.stop();
+  } catch {
+    // ignore
+  }
+  try {
+    orcaMonitor.stop();
   } catch {
     // ignore
   }
