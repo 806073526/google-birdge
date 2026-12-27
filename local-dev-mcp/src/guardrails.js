@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
-import { BASE_DIR, DATA_DIR } from './config.js';
+import { BASE_DIR, DATA_DIR, LOGS_DIR } from './config.js';
 
 const IS_WIN = process.platform === 'win32';
 
@@ -72,31 +72,73 @@ export function isInsideRoot(targetPath, rootPath) {
 }
 
 const REPO_ROOT_DIR = path.resolve(BASE_DIR, '..');
+const LOCAL_SRC_DIR = path.join(BASE_DIR, 'src');
+const LOCAL_CONFIG_JS = path.join(LOCAL_SRC_DIR, 'config.js');
+const FRPC_DIR = path.join(REPO_ROOT_DIR, 'frpc');
+const FRPC_TOML = path.join(FRPC_DIR, 'frpc.toml');
+const FRPC_LOGS_DIR = path.join(FRPC_DIR, 'logs');
 
-const PROTECTED_PATHS = [
+const STRICT_SENSITIVE_DIRS = [
   DATA_DIR,
+  LOGS_DIR,
+  FRPC_LOGS_DIR
+];
+
+const STRICT_SENSITIVE_FILES = [
+  LOCAL_CONFIG_JS,
+  FRPC_TOML
+];
+
+const READ_ONLY_PROTECTED_DIRS = [
   BASE_DIR,
-  REPO_ROOT_DIR
+  FRPC_DIR
 ];
 
 const SAFE_ENV_TEMPLATE_RE = /^\.env\.(example|sample|template)$/i;
+const SENSITIVE_CREDENTIAL_EXT_RE = /\.(key|pem|p12|pfx|jks|kdbx)$/i;
 
-export function isProtectedPath(targetPath) {
-  if (PROTECTED_PATHS.some((p) => isInsideRoot(targetPath, p))) {
+export function isSensitivePath(targetPath) {
+  const resolved = path.resolve(targetPath);
+  if (STRICT_SENSITIVE_DIRS.some((dir) => isInsideRoot(resolved, dir))) {
     return true;
   }
-  const base = path.basename(targetPath).toLowerCase();
-  if (base === 'auth-state.json') {
+  if (STRICT_SENSITIVE_FILES.some((file) => isSamePath(resolved, file))) {
+    return true;
+  }
+  const base = path.basename(resolved).toLowerCase();
+  if (base === 'auth-state.json' || base === 'orca-runtime.json') {
     return true;
   }
   if ((base === '.env' || base.startsWith('.env.')) && !SAFE_ENV_TEMPLATE_RE.test(base)) {
+    return true;
+  }
+  if (SENSITIVE_CREDENTIAL_EXT_RE.test(base)) {
+    return true;
+  }
+  return false;
+}
+
+export function isWriteProtectedPath(targetPath) {
+  const resolved = path.resolve(targetPath);
+  return READ_ONLY_PROTECTED_DIRS.some((dir) => isInsideRoot(resolved, dir));
+}
+
+export function isProtectedPath(targetPath, options = {}) {
+  const access = options?.access === 'read' ? 'read' : 'write';
+  if (isSensitivePath(targetPath)) {
+    return true;
+  }
+  if (access !== 'read' && isWriteProtectedPath(targetPath)) {
     return true;
   }
   return false;
 }
 
 export function validatePath(inputPath, allowedRoots, options = {}) {
-  const { allowProtected = false, baseDir = null, readOnly = false } = options;
+  const { allowProtected = false, baseDir = null, readOnly = false, access = null } = options;
+  const effectiveAccess = access === 'read' || access === 'write'
+    ? access
+    : (readOnly ? 'read' : 'write');
   if (!inputPath || typeof inputPath !== 'string') {
     throw new Error('Path must be a non-empty string.');
   }
@@ -137,7 +179,10 @@ export function validatePath(inputPath, allowedRoots, options = {}) {
     throw new Error(`Access denied: "${inputPath}" does not exist; read-only temp roots only allow existing files.`);
   }
 
-  if (!allowProtected && isProtectedPath(realTarget)) {
+  if (!allowProtected && isProtectedPath(realTarget, { access: effectiveAccess })) {
+    if (effectiveAccess !== 'read' && !isSensitivePath(realTarget) && isWriteProtectedPath(realTarget)) {
+      throw new Error(`Access denied: "${inputPath}" is read-only protected (writes are not permitted).`);
+    }
     throw new Error(`Access denied: "${inputPath}" points to protected server credentials/configuration.`);
   }
 
@@ -161,8 +206,9 @@ const FORBIDDEN_COMMAND_PATTERNS = [
   { re: /\bremove-item\b[^\n]*(-recurse|-r\b)/i, reason: 'recursive PowerShell deletion' },
   { re: /\\\\[a-z0-9_.-]+\\/i, reason: 'UNC network path' },
   { re: /\$env:|%[a-z0-9_]+%/i, reason: 'environment variable expansion' },
-  { re: /local-dev-mcp|frpc\.toml|auth-state\.json/i, reason: 'protected credential/config path reference' },
-  { re: /(^|[\s"'\\/])\.env(\.[a-z0-9_-]+)?(?=$|[\s"'])/i, reason: 'environment secret file (.env) reference' }
+  { re: /local-dev-mcp|frpc\.toml|auth-state\.json|orca-runtime\.json/i, reason: 'protected credential/config path reference' },
+  { re: /(^|[\s"'\\/])\.env(\.[a-z0-9_-]+)?(?=$|[\s"'])/i, reason: 'environment secret file (.env) reference' },
+  { re: /(^|[\s"'\\/])[^\s"'\\/]+\.(key|pem|p12|pfx|jks|kdbx)(?=$|[\s"'])/i, reason: 'private key/certificate file reference' }
 ];
 
 export function validateCommand(command, cwd, allowedRoots) {

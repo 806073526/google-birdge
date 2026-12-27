@@ -66,11 +66,14 @@
   const observerHelpers = globalThis.T3ContentObserverHelpers || null;
   const routeQueue = globalThis.T3BridgeRouteQueue || null;
   const pendingConsumption = globalThis.T3PendingConsumption || null;
-  const OWN_UI_SELECTOR = '#t3-gemini-bridge-toast, #t3-auto-continue-bar, #t3-bridge-switch-bar, #t3-switch-countdown-bar, #t3-pending-indicator, #t3-quick-continue-group, #t3-quick-continue-btn, #t3-append-continue-btn';
-  const GEMINI_OWN_UI_IDS = new Set(['t3-bridge-switch-bar', 't3-switch-countdown-bar', 't3-pending-indicator', 't3-auto-continue-bar', 't3-quick-continue-group', 't3-quick-continue-btn', 't3-append-continue-btn']);
+  const OWN_UI_SELECTOR = '#t3-gemini-bridge-toast, #t3-auto-continue-bar, #t3-bridge-switch-bar, #t3-switch-countdown-bar, #t3-pending-indicator, #t3-quick-continue-group, #t3-quick-continue-btn, #t3-append-continue-btn, #t3-bridge-status-wrap, #t3-bridge-status-dot, #t3-bridge-status-tooltip';
+  const GEMINI_OWN_UI_IDS = new Set(['t3-bridge-switch-bar', 't3-switch-countdown-bar', 't3-pending-indicator', 't3-auto-continue-bar', 't3-quick-continue-group', 't3-quick-continue-btn', 't3-append-continue-btn', 't3-bridge-status-wrap', 't3-bridge-status-dot', 't3-bridge-status-tooltip']);
   const QUICK_CONTINUE_GROUP_ID = 't3-quick-continue-group';
   const QUICK_CONTINUE_BTN_ID = 't3-quick-continue-btn';
   const APPEND_CONTINUE_BTN_ID = 't3-append-continue-btn';
+  const BRIDGE_STATUS_WRAP_ID = 't3-bridge-status-wrap';
+  const BRIDGE_STATUS_DOT_ID = 't3-bridge-status-dot';
+  const BRIDGE_STATUS_TOOLTIP_ID = 't3-bridge-status-tooltip';
 
   const processedEventIds = new Set();
   const queuedIds = new Set();
@@ -92,6 +95,19 @@
   let quickContinueGroup = null;
   let quickContinueBtn = null;
   let appendContinueBtn = null;
+  let bridgeStatusWrap = null;
+  let bridgeStatusDot = null;
+  let bridgeStatusTooltip = null;
+  let bridgeStatusSummary = {
+    sseStatus: { state: 'disconnected', message: '未连接', at: 0 },
+    bound: false,
+    boundTabUrl: '',
+    currentChatId: '',
+    pendingCount: 0,
+    runningTasksCount: 0,
+    runningTasksDetail: { t3: 0, orca: 0, orcaWatching: 0, jobs: 0, pending: 0 }
+  };
+  let lastReportedDocumentTitle = '';
   let quickContinueInFlight = false;
   let quickContinueFeedbackTimer = null;
   let appendContinueInFlight = false;
@@ -618,15 +634,22 @@
   }
 
   function reportLocationIfChanged() {
-    if (location.href === lastUrlEventReported) return;
-    lastUrlEventReported = location.href;
-    lastUserActivityAt = 0;
-    chrome.runtime.sendMessage({
-      target: 'background',
-      type: 'tab-url-changed',
-      url: location.href
-    }).catch(() => {});
+    const currentTitle = String(typeof document !== 'undefined' ? (document.title || '') : '').trim();
+    const urlChanged = location.href !== lastUrlEventReported;
+    const titleChanged = Boolean(currentTitle && currentTitle !== lastReportedDocumentTitle && !/^google\s*gemini$/i.test(currentTitle));
+    if (!urlChanged && !titleChanged) return;
+    lastReportedDocumentTitle = currentTitle;
+    if (urlChanged) {
+      lastUrlEventReported = location.href;
+      lastUserActivityAt = 0;
+      chrome.runtime.sendMessage({
+        target: 'background',
+        type: 'tab-url-changed',
+        url: location.href
+      }).catch(() => {});
+    }
     reportSessionHint();
+    if (typeof renderBridgeStatusDot === 'function') renderBridgeStatusDot();
   }
 
   let lastSubmitFingerprint = '';
@@ -1958,6 +1981,196 @@
     }
   }
 
+  function formatBridgeStatusView(summary, currentUrl = '') {
+    const safeSummary = summary && typeof summary === 'object' ? summary : {};
+    const sse = safeSummary.sseStatus && typeof safeSummary.sseStatus === 'object'
+      ? safeSummary.sseStatus
+      : { state: 'disconnected', message: '未连接' };
+    const state = String(sse.state || 'disconnected');
+    let dotColor = '#ef4444';
+    let sseLabel = '未连接';
+    if (state === 'connected') {
+      dotColor = '#22c55e';
+      sseLabel = '已连接';
+    } else if (state === 'connecting' || state === 'reconnecting') {
+      dotColor = '#f59e0b';
+      sseLabel = state === 'reconnecting' ? '重连中' : '连接中';
+    }
+    const chatId = extractCurrentChatIdFromUrl(currentUrl || (typeof location !== 'undefined' ? location.href : ''))
+      || String(safeSummary.currentChatId || '');
+    const bound = Boolean(safeSummary.bound || boundTabConfirmed);
+    const chatLine = chatId
+      ? `会话：${chatId}（${bound ? '已绑定' : '活跃同步'}）`
+      : `会话：未进入具体对话（${bound ? '标签已绑定' : '未绑定'}）`;
+    const runningCount = Math.max(0, Number(safeSummary.runningTasksCount) || 0);
+    const pendingCount = Math.max(0, Number(safeSummary.pendingCount ?? pendingCallbacks.length) || 0);
+    const taskLine = pendingCount > 0
+      ? `后台任务：${runningCount} 运行中 · 待回调 ${pendingCount}`
+      : `后台任务：${runningCount} 运行中`;
+    const sseLine = `SSE：${sseLabel}`;
+    const ariaLabel = `${sseLine} | ${chatLine} | ${taskLine}`;
+    return { dotColor, sseLine, chatLine, taskLine, ariaLabel, state, runningCount, pendingCount, chatId, bound };
+  }
+
+  function applyBridgeStatusTheme() {
+    if (!bridgeStatusDot || !bridgeStatusTooltip) return;
+    const dark = isDarkTheme();
+    bridgeStatusDot.style.background = dark ? 'rgba(30, 41, 59, 0.92)' : 'rgba(255, 255, 255, 0.94)';
+    bridgeStatusDot.style.borderColor = dark ? 'rgba(148, 163, 184, 0.35)' : 'rgba(148, 163, 184, 0.48)';
+    bridgeStatusDot.style.boxShadow = dark ? '0 4px 14px rgba(0, 0, 0, 0.38)' : '0 4px 14px rgba(15, 23, 42, 0.14)';
+    bridgeStatusTooltip.style.background = dark ? 'rgba(15, 23, 42, 0.96)' : 'rgba(255, 255, 255, 0.98)';
+    bridgeStatusTooltip.style.color = dark ? '#f8fafc' : '#0f172a';
+    bridgeStatusTooltip.style.borderColor = dark ? 'rgba(148, 163, 184, 0.32)' : 'rgba(148, 163, 184, 0.45)';
+    bridgeStatusTooltip.style.boxShadow = dark ? '0 8px 24px rgba(0, 0, 0, 0.48)' : '0 8px 24px rgba(15, 23, 42, 0.16)';
+  }
+
+  function renderBridgeStatusDot() {
+    if (!bridgeStatusDot || !bridgeStatusTooltip) return;
+    applyBridgeStatusTheme();
+    const view = formatBridgeStatusView(bridgeStatusSummary, typeof location !== 'undefined' ? location.href : '');
+    const innerDot = bridgeStatusDot.querySelector?.('[data-t3-status-core="1"]') || bridgeStatusDot.firstChild;
+    if (innerDot && innerDot.style) {
+      innerDot.style.background = view.dotColor;
+      innerDot.style.boxShadow = view.runningCount > 0
+        ? `0 0 0 2px rgba(59, 130, 246, 0.45), 0 0 6px ${view.dotColor}`
+        : `0 0 5px ${view.dotColor}`;
+    }
+    bridgeStatusDot.setAttribute('aria-label', view.ariaLabel);
+    bridgeStatusDot.title = view.ariaLabel;
+    bridgeStatusTooltip.textContent = `${view.sseLine}\n${view.chatLine}\n${view.taskLine}`;
+  }
+
+  function refreshBridgeStatusFromBackground() {
+    try {
+      chrome.runtime.sendMessage({
+        target: 'background',
+        type: 'get-bridge-status-summary',
+        url: typeof location !== 'undefined' ? location.href : ''
+      })
+        .then((response) => {
+          if (response?.ok && response.summary) {
+            bridgeStatusSummary = { ...bridgeStatusSummary, ...response.summary };
+            renderBridgeStatusDot();
+          }
+        })
+        .catch(() => {});
+    } catch {}
+  }
+
+  function ensureBridgeStatusDot(group) {
+    if (!group) return null;
+    const existingWrap = (typeof document.getElementById === 'function' ? document.getElementById(BRIDGE_STATUS_WRAP_ID) : null)
+      || (bridgeStatusWrap && bridgeStatusWrap.isConnected ? bridgeStatusWrap : null);
+    let wrap = existingWrap;
+    let dotBtn = (typeof document.getElementById === 'function' ? document.getElementById(BRIDGE_STATUS_DOT_ID) : null)
+      || (bridgeStatusDot && bridgeStatusDot.isConnected ? bridgeStatusDot : null);
+    let tooltip = (typeof document.getElementById === 'function' ? document.getElementById(BRIDGE_STATUS_TOOLTIP_ID) : null)
+      || (bridgeStatusTooltip && bridgeStatusTooltip.isConnected ? bridgeStatusTooltip : null);
+
+    if (!wrap) {
+      wrap = document.createElement('div');
+      wrap.id = BRIDGE_STATUS_WRAP_ID;
+      wrap.setAttribute('data-t3-own-ui', '1');
+      wrap.style.cssText = 'position:relative;display:inline-flex;align-items:center';
+    }
+    if (!dotBtn) {
+      dotBtn = document.createElement('button');
+      dotBtn.id = BRIDGE_STATUS_DOT_ID;
+      dotBtn.type = 'button';
+      dotBtn.setAttribute('data-t3-own-ui', '1');
+      dotBtn.style.cssText = [
+        'width:22px',
+        'height:22px',
+        'padding:0',
+        'border-radius:999px',
+        'border:1px solid rgba(148,163,184,0.35)',
+        'display:inline-flex',
+        'align-items:center',
+        'justify-content:center',
+        'cursor:default',
+        'user-select:none',
+        'backdrop-filter:blur(8px)',
+        'transition:background-color .15s ease,border-color .15s ease'
+      ].join(';');
+      const core = document.createElement('span');
+      core.setAttribute('data-t3-status-core', '1');
+      core.style.cssText = 'width:8px;height:8px;border-radius:999px;display:block;background:#ef4444';
+      dotBtn.appendChild(core);
+      const showTip = () => {
+        if (bridgeStatusTooltip) bridgeStatusTooltip.style.display = 'block';
+        refreshBridgeStatusFromBackground();
+      };
+      const hideTip = () => {
+        if (bridgeStatusTooltip) bridgeStatusTooltip.style.display = 'none';
+      };
+      dotBtn.addEventListener('mouseenter', showTip);
+      dotBtn.addEventListener('mouseleave', hideTip);
+      dotBtn.addEventListener('focus', showTip);
+      dotBtn.addEventListener('blur', hideTip);
+      dotBtn.addEventListener('click', (event) => {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        refreshBridgeStatusFromBackground();
+      });
+    }
+    if (!tooltip) {
+      tooltip = document.createElement('div');
+      tooltip.id = BRIDGE_STATUS_TOOLTIP_ID;
+      tooltip.setAttribute('data-t3-own-ui', '1');
+      tooltip.setAttribute('role', 'tooltip');
+      tooltip.style.cssText = [
+        'display:none',
+        'position:absolute',
+        'right:0',
+        'bottom:calc(100% + 8px)',
+        'min-width:210px',
+        'max-width:300px',
+        'padding:7px 10px',
+        'border-radius:8px',
+        'border:1px solid rgba(148,163,184,0.32)',
+        'font:11px/1.55 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif',
+        'white-space:pre-line',
+        'pointer-events:none',
+        'z-index:2147483646'
+      ].join(';');
+      tooltip.style.display = 'none';
+    }
+    if (dotBtn.parentElement !== wrap) wrap.appendChild?.(dotBtn);
+    if (tooltip.parentElement !== wrap) wrap.appendChild?.(tooltip);
+    if (wrap.parentElement !== group) {
+      if (typeof group.insertBefore === 'function' && group.firstChild) {
+        group.insertBefore(wrap, group.firstChild);
+      } else {
+        group.appendChild?.(wrap);
+      }
+    }
+    bridgeStatusWrap = wrap;
+    bridgeStatusDot = dotBtn;
+    bridgeStatusTooltip = tooltip;
+    renderBridgeStatusDot();
+    return dotBtn;
+  }
+
+  function removeBridgeStatusDot() {
+    try {
+      if (typeof document.querySelectorAll === 'function') {
+        for (const id of [BRIDGE_STATUS_WRAP_ID, BRIDGE_STATUS_DOT_ID, BRIDGE_STATUS_TOOLTIP_ID]) {
+          for (const node of Array.from(document.querySelectorAll(`#${id}`) || [])) {
+            node?.remove?.();
+          }
+        }
+      }
+    } catch {}
+    for (const ref of [bridgeStatusTooltip, bridgeStatusDot, bridgeStatusWrap]) {
+      if (ref) {
+        try { ref.remove?.(); } catch {}
+      }
+    }
+    bridgeStatusWrap = null;
+    bridgeStatusDot = null;
+    bridgeStatusTooltip = null;
+  }
+
   function ensureQuickContinueButton() {
     const dedupeById = (id) => {
       let list = [];
@@ -2029,11 +2242,17 @@
     quickContinueGroup = group;
     quickContinueBtn = quickBtn;
     appendContinueBtn = appendBtn;
+    if (typeof ensureBridgeStatusDot === 'function') {
+      ensureBridgeStatusDot(group);
+    }
     layoutCornerOverlays();
     return quickBtn;
   }
 
   function removeQuickContinueButton() {
+    if (typeof removeBridgeStatusDot === 'function') {
+      removeBridgeStatusDot();
+    }
     if (quickContinueFeedbackTimer) {
       clearTimeout(quickContinueFeedbackTimer);
       quickContinueFeedbackTimer = null;
@@ -2079,7 +2298,7 @@
         const composerEl = inputEl?.closest?.('rich-textarea') || inputEl;
         const inputRect = composerEl?.getBoundingClientRect?.();
         if (inputRect && inputRect.width > 0 && inputRect.height > 0) {
-          const btnLeftEstimate = viewportWidth - 210;
+          const btnLeftEstimate = viewportWidth - 245;
           if (inputRect.right > btnLeftEstimate && inputRect.bottom > viewportHeight - 64 && inputRect.top > 120) {
             quickBottom = Math.min(viewportHeight - 80, Math.max(16, Math.round(viewportHeight - inputRect.top + 10)));
           }
@@ -2153,7 +2372,9 @@
   async function updatePendingCallbacks(list) {
     pendingCallbacks = Array.isArray(list) ? list : [];
     if (pendingCallbacks.length === 0) pendingIndicatorExpanded = false;
+    bridgeStatusSummary = { ...bridgeStatusSummary, pendingCount: pendingCallbacks.length };
     renderPendingIndicator();
+    if (typeof renderBridgeStatusDot === 'function') renderBridgeStatusDot();
   }
 
   function getTailPreview(text, maxChars = 80) {
@@ -3525,6 +3746,7 @@
         if (!quickContinueGroup || !quickContinueGroup.isConnected || !quickContinueBtn || !quickContinueBtn.isConnected || !appendContinueBtn || !appendContinueBtn.isConnected) {
           ensureQuickContinueButton();
         }
+        reportLocationIfChanged();
         onDomActivity();
         if (assistantBaselineReady && !processing) {
           const relevant = mutations.some((mutation) => {
@@ -3608,6 +3830,7 @@
       }
     }
     refreshBoundStateFromStorage();
+    refreshBridgeStatusFromBackground();
     onAutoContinueActivity();
     if (assistantBaselineRefreshTimer) clearTimeout(assistantBaselineRefreshTimer);
     assistantBaselineRefreshTimer = setTimeout(() => {
@@ -3810,6 +4033,15 @@
       boundTabUrl = String(message.tabUrl || boundTabUrl || '');
       boundTabConfirmed = true;
       updatePendingCallbacks(message.pending || []);
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (message.type === 't3-bridge-status-update') {
+      if (message.summary && typeof message.summary === 'object') {
+        bridgeStatusSummary = { ...bridgeStatusSummary, ...message.summary };
+        renderBridgeStatusDot();
+      }
       sendResponse({ ok: true });
       return false;
     }
@@ -4108,6 +4340,7 @@
   fetchPendingCallbacksFromBackground();
   reportLocationIfChanged();
   refreshBoundStateFromStorage();
+  refreshBridgeStatusFromBackground();
   chrome.runtime.sendMessage({ target: 'background', type: 'get-settings' })
     .then((response) => {
       if (response?.ok && response.settings) {

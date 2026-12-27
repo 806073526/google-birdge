@@ -7,7 +7,8 @@ import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from '@modelconte
 import { metadataHandler } from '@modelcontextprotocol/sdk/server/auth/handlers/metadata.js';
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
 import { loadConfig } from './config.js';
-import { DEFAULT_GEMINI_WEB_USAGE_FILE } from './gemini-usage-logger.js';
+import { DEFAULT_GEMINI_WEB_USAGE_FILE, createActiveGeminiChatStore } from './gemini-usage-logger.js';
+import { listJobs } from './jobs.js';
 import { PersistentOAuthProvider } from './oauth-provider.js';
 import {
   registerDevTools,
@@ -29,6 +30,10 @@ config.resolveDispatchContext = (argsOrDispatchedAt, sourceUrl, sourceHost) => {
   return resolveDispatchContextWithSubmitQueue(sourceUrl, sourceHost, argsOrDispatchedAt);
 };
 config.peekDispatchContext = (args = {}) => peekDispatchContextWithoutConsuming(args);
+const activeGeminiChatStore = createActiveGeminiChatStore({
+  normalizeChatId: normalizeSourceChatId
+});
+config.getActiveGeminiChat = () => activeGeminiChatStore.get();
 if (!config.geminiWebUsageFile) {
   config.geminiWebUsageFile = DEFAULT_GEMINI_WEB_USAGE_FILE;
 }
@@ -489,13 +494,80 @@ function handleMonitorDispatched(payload) {
   });
 }
 
-function getCombinedRecentEvents() {
+function parseLocalEventTimestampMs(event) {
+  const explicit = Number(event?.createdAtMs);
+  if (Number.isFinite(explicit) && explicit > 0) return explicit;
+  const raw = String(event?.time || '').trim();
+  if (!raw) return 0;
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/.exec(raw);
+  if (m) {
+    const dt = new Date(
+      Number(m[1]),
+      Number(m[2]) - 1,
+      Number(m[3]),
+      Number(m[4]),
+      Number(m[5]),
+      Number(m[6])
+    );
+    const ms = dt.getTime();
+    if (Number.isFinite(ms)) return ms;
+  }
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function getCombinedRecentEvents({ sinceMs = 0, afterEventId = '' } = {}) {
   const combined = [
     ...t3Monitor.getRecentEvents(),
     ...orcaMonitor.getRecentEvents()
   ];
   combined.sort((a, b) => String(a?.time || '').localeCompare(String(b?.time || '')));
-  return combined.slice(-30);
+  let result = combined.slice(-30);
+  const cleanAfterId = String(afterEventId || '').trim();
+  if (cleanAfterId) {
+    const idx = result.findIndex((ev) => ev && ev.eventId === cleanAfterId);
+    if (idx >= 0) {
+      result = result.slice(idx + 1);
+    }
+  }
+  const minTs = Number(sinceMs) || 0;
+  if (minTs > 0) {
+    result = result.filter((ev) => {
+      const ts = parseLocalEventTimestampMs(ev);
+      return ts === 0 || ts >= minTs;
+    });
+  }
+  return result;
+}
+
+function getRunningTasksSummary() {
+  const nowMs = Date.now();
+  const activeWindowMs = 30 * 60 * 1000;
+  let t3Running = 0;
+  for (const item of Object.values(t3Monitor.state?.tracked || {})) {
+    if (!item || typeof item !== 'object') continue;
+    const updatedMs = Date.parse(String(item.updatedAt || item.trackedAt || '')) || 0;
+    if (!updatedMs || nowMs - updatedMs > activeWindowMs) continue;
+    const notifiedRunId = item.eventNotified?.runId || null;
+    const notifiedAtMs = Date.parse(String(item.eventNotified?.sentAt || '')) || 0;
+    const hasPendingRun = Boolean(
+      (item.runId && notifiedRunId !== item.runId)
+      || (!item.eventNotified && updatedMs > 0)
+      || (notifiedAtMs > 0 && updatedMs > notifiedAtMs + 1000)
+    );
+    if (hasPendingRun) t3Running += 1;
+  }
+  const orcaCounts = typeof orcaMonitor.getActiveCounts === 'function'
+    ? orcaMonitor.getActiveCounts()
+    : { pending: 0, watching: 0 };
+  const runningJobs = listJobs({ status: 'running', limit: 100 }).length;
+  return {
+    total: t3Running + orcaCounts.pending + runningJobs,
+    t3: t3Running,
+    orca: orcaCounts.pending,
+    orcaWatching: orcaCounts.watching,
+    jobs: runningJobs
+  };
 }
 
 t3Monitor.setEventSink((event) => {
@@ -607,8 +679,62 @@ app.get('/local/t3-events', (req, res) => {
   res.on('error', cleanup);
 });
 
-app.get('/local/t3-events/recent', (_req, res) => {
-  res.status(200).json({ ok: true, events: getCombinedRecentEvents() });
+app.get('/local/t3-events/recent', (req, res) => {
+  const sinceMs = req.query.since !== undefined ? Number(req.query.since) : 0;
+  const afterEventId = typeof req.query.afterEventId === 'string' ? req.query.afterEventId : '';
+  const events = getCombinedRecentEvents({
+    sinceMs: Number.isFinite(sinceMs) && sinceMs > 0 ? sinceMs : 0,
+    afterEventId
+  });
+  res.status(200).json({
+    ok: true,
+    events,
+    serverTimeMs: Date.now(),
+    runningTasks: getRunningTasksSummary()
+  });
+});
+
+app.get('/local/bridge-status', (_req, res) => {
+  res.status(200).json({
+    ok: true,
+    serverTimeMs: Date.now(),
+    sseClients: localEventClients.size,
+    runningTasks: getRunningTasksSummary(),
+    activeChat: activeGeminiChatStore.get()
+  });
+});
+
+app.post('/local/gemini-active-chat', express.text({ type: '*/*', limit: '64kb' }), (req, res) => {
+  let body = {};
+  try {
+    body = req.body ? JSON.parse(String(req.body)) : {};
+  } catch {
+    res.status(400).json({ ok: false, error: 'invalid-json' });
+    return;
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    res.status(400).json({ ok: false, error: 'invalid-payload' });
+    return;
+  }
+  const activeChat = activeGeminiChatStore.update({
+    chatId: body.chatId || body.sourceChatId || '',
+    sourceUrl: body.sourceUrl || body.chatUrl || body.url || '',
+    title: body.title || body.sourceTitle || '',
+    tabId: body.tabId ?? null,
+    updatedAtMs: body.updatedAtMs ?? body.updatedAt
+  });
+  if (!activeChat) {
+    res.status(400).json({ ok: false, error: 'invalid-chat-id' });
+    return;
+  }
+  res.status(200).json({ ok: true, activeChat });
+});
+
+app.get('/local/gemini-active-chat', (_req, res) => {
+  res.status(200).json({
+    ok: true,
+    activeChat: activeGeminiChatStore.get()
+  });
 });
 
 app.post('/local/t3-events/test', (_req, res) => {
@@ -649,6 +775,13 @@ app.post('/local/t3-events/session-hint', express.text({ type: '*/*', limit: '64
     isBound: body.isBound === true,
     source: String(body.source || '')
   });
+  if (normalized && body.active !== false) {
+    activeGeminiChatStore.update({
+      sourceUrl: normalized,
+      title: body.sourceTitle || '',
+      tabId: body.tabId ?? null
+    });
+  }
   let queuedSubmit = null;
   if ((body.eventType === 'submit' || body.kind === 'submit') && normalized) {
     queuedSubmit = enqueueSubmitEvent({
@@ -676,6 +809,13 @@ app.post('/local/t3-events/submit', express.text({ type: '*/*', limit: '64kb' })
     res.status(400).json({ ok: false, error: 'invalid-source-url' });
     return;
   }
+  activeGeminiChatStore.update({
+    chatId: entry.sourceChatId,
+    sourceUrl: entry.sourceUrl,
+    title: entry.sourceTitle || '',
+    tabId: entry.tabId ?? null,
+    updatedAtMs: entry.submittedAt
+  });
   res.status(200).json({
     ok: true,
     id: entry.id,
@@ -777,6 +917,8 @@ app.get('/local/t3-events/debug-state', async (req, res) => {
       sourceOrigin: item.sourceOrigin || 'ambiguous',
       ambiguousSource: Boolean(item.ambiguousSource),
       pendingTurnId: item.pendingTurn?.turnId || null,
+      followUpWatching: Boolean(item.followUpWatch),
+      followUpCount: Number(item.followUpWatch?.followUpCount) || 0,
       lastNotifiedTurnId: item.lastNotifiedTurnId || null,
       updatedAt: item.updatedAt || item.trackedAt || ''
     }));
@@ -784,6 +926,8 @@ app.get('/local/t3-events/debug-state', async (req, res) => {
     ok: true,
     sseClients: localEventClients.size,
     refreshed,
+    runningTasks: getRunningTasksSummary(),
+    activeGeminiChat: activeGeminiChatStore.get(),
     submitQueue: {
       ttlMs: SUBMIT_QUEUE_TTL_MS,
       pendingCount: pendingSubmits.length,

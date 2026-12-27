@@ -301,6 +301,28 @@ export async function markSeenEvent(eventId) {
   return true;
 }
 
+export async function getSeenEventIds() {
+  const stored = await chrome.storage.local.get('seenEventIds');
+  return Array.isArray(stored.seenEventIds) ? stored.seenEventIds : [];
+}
+
+export async function markSeenEventsBatch(eventIds = []) {
+  const incoming = (Array.isArray(eventIds) ? eventIds : []).filter((id) => typeof id === 'string' && id.trim());
+  if (incoming.length === 0) return getSeenEventIds();
+  const existing = await getSeenEventIds();
+  const seen = new Set(existing);
+  const next = [...existing];
+  for (const id of incoming) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      next.unshift(id);
+    }
+  }
+  const trimmed = next.slice(0, 200);
+  await chrome.storage.local.set({ seenEventIds: trimmed });
+  return trimmed;
+}
+
 export async function resetThreadCounts() {
   await chrome.storage.local.set({ threadAutoCounts: {} });
 }
@@ -372,17 +394,105 @@ export function buildCallbackText(event) {
   return `[T3回调][${status}] 线程「${title}」(threadId: ${threadId}${chatRef}) ${action}`;
 }
 
+const SSE_HEARTBEAT_TIMEOUT_MS = 45000;
+const SSE_RECONNECT_BASE_MS = 1000;
+const SSE_RECONNECT_MAX_MS = 30000;
+
+export function getSseHeartbeatTimeoutMs() {
+  return SSE_HEARTBEAT_TIMEOUT_MS;
+}
+
+export function computeSseReconnectDelay(attempt = 0, {
+  baseMs = SSE_RECONNECT_BASE_MS,
+  maxMs = SSE_RECONNECT_MAX_MS,
+  jitterRatio = 0
+} = {}) {
+  const safeAttempt = Math.max(0, Math.floor(Number(attempt) || 0));
+  const safeBase = Math.max(100, Number(baseMs) || SSE_RECONNECT_BASE_MS);
+  const safeMax = Math.max(safeBase, Number(maxMs) || SSE_RECONNECT_MAX_MS);
+  const raw = Math.min(safeMax, safeBase * (2 ** safeAttempt));
+  const safeJitter = Math.max(0, Math.min(0.5, Number(jitterRatio) || 0));
+  if (safeJitter <= 0) return Math.round(raw);
+  const offset = (Math.random() * 2 - 1) * raw * safeJitter;
+  return Math.max(100, Math.min(safeMax, Math.round(raw + offset)));
+}
+
+export function isSseHeartbeatTimedOut(lastActivityAt, nowMs = Date.now(), timeoutMs = SSE_HEARTBEAT_TIMEOUT_MS) {
+  const last = Number(lastActivityAt) || 0;
+  if (last <= 0) return false;
+  const limit = Math.max(5000, Number(timeoutMs) || SSE_HEARTBEAT_TIMEOUT_MS);
+  return (Number(nowMs) - last) > limit;
+}
+
+export function parseEventTimestampMs(event) {
+  const explicit = Number(event?.createdAtMs);
+  if (Number.isFinite(explicit) && explicit > 0) return explicit;
+  const raw = String(event?.time || '').trim();
+  if (!raw) return 0;
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/.exec(raw);
+  if (m) {
+    const dt = new Date(
+      Number(m[1]),
+      Number(m[2]) - 1,
+      Number(m[3]),
+      Number(m[4]),
+      Number(m[5]),
+      Number(m[6])
+    );
+    const ms = dt.getTime();
+    if (Number.isFinite(ms)) return ms;
+  }
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function filterUnconsumedCatchUpEvents(events, {
+  seenEventIds = [],
+  consumedPendingKeys = [],
+  pendingCallbacks = [],
+  sinceMs = 0,
+  graceMs = 60000
+} = {}) {
+  if (!Array.isArray(events) || events.length === 0) return [];
+  const seenSet = new Set(Array.isArray(seenEventIds) ? seenEventIds : []);
+  const consumedList = Array.isArray(consumedPendingKeys) ? consumedPendingKeys : [];
+  const pendingList = Array.isArray(pendingCallbacks) ? pendingCallbacks : [];
+  const cutoffMs = Number(sinceMs) > 0 ? Math.max(0, Number(sinceMs) - Math.max(0, Number(graceMs) || 0)) : 0;
+  const batchSeen = new Set();
+  const out = [];
+
+  for (const event of events) {
+    if (!event || typeof event !== 'object') continue;
+    const eventId = String(event.eventId || '').trim();
+    if (!eventId || seenSet.has(eventId) || batchSeen.has(eventId)) continue;
+    if (String(event.threadId || '') === 'local-test') continue;
+    if (isConsumed(consumedList, event)) continue;
+    if (pendingList.some((entry) => samePendingIdentity(entry, event))) continue;
+    if (cutoffMs > 0) {
+      const ts = parseEventTimestampMs(event);
+      if (ts > 0 && ts < cutoffMs) continue;
+    }
+    batchSeen.add(eventId);
+    out.push(event);
+  }
+  return out;
+}
+
 export async function getBridgeState() {
   const stored = await chrome.storage.local.get('bridgeState');
   const bridgeState = stored.bridgeState && typeof stored.bridgeState === 'object' ? stored.bridgeState : {};
   return {
     everConnected: bridgeState.everConnected === true,
-    disconnectedAt: Number(bridgeState.disconnectedAt) || 0
+    disconnectedAt: Number(bridgeState.disconnectedAt) || 0,
+    lastConnectedAt: Number(bridgeState.lastConnectedAt) || 0,
+    lastServerHeartbeatAt: Number(bridgeState.lastServerHeartbeatAt) || 0,
+    lastCatchUpAt: Number(bridgeState.lastCatchUpAt) || 0
   };
 }
 
 export async function setBridgeState(patch) {
   const current = await getBridgeState();
-  await chrome.storage.local.set({ bridgeState: { ...current, ...patch } });
-  return { ...current, ...patch };
+  const next = { ...current, ...(patch || {}) };
+  await chrome.storage.local.set({ bridgeState: next });
+  return next;
 }

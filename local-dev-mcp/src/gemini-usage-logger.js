@@ -9,8 +9,80 @@ export const DEFAULT_GEMINI_WEB_USAGE_FILE = path.join(
 );
 
 const CJK_CHAR_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff\u3000-\u303f\uff00-\uffef]/g;
+export const DEFAULT_ACTIVE_GEMINI_CHAT_TTL_MS = 30 * 60 * 1000;
 
 let writeChain = Promise.resolve();
+
+function sanitizeGeminiTitle(rawTitle) {
+  const title = String(rawTitle || '').trim();
+  return /^google\s*gemini$/i.test(title) ? '' : title;
+}
+
+function normalizeActiveChatId(rawValue, normalizeFn = null) {
+  const raw = String(rawValue || '').trim();
+  if (!raw) return '';
+  if (typeof normalizeFn === 'function') {
+    const normalized = String(normalizeFn(raw) || '').trim();
+    if (normalized) return normalized;
+  }
+  const urlMatch = /\/(?:u\/\d+\/)?app\/([^/?#]+)/i.exec(raw);
+  if (urlMatch) {
+    try {
+      return decodeURIComponent(urlMatch[1]).trim();
+    } catch {
+      return urlMatch[1].trim();
+    }
+  }
+  const cPrefixed = /^c_([0-9a-f]{16})$/i.exec(raw);
+  if (cPrefixed) return cPrefixed[1];
+  if (/^[A-Za-z0-9._-]+$/.test(raw)) return raw;
+  return '';
+}
+
+export function createActiveGeminiChatStore({
+  ttlMs = DEFAULT_ACTIVE_GEMINI_CHAT_TTL_MS,
+  now = () => Date.now(),
+  normalizeChatId = null
+} = {}) {
+  let active = null;
+  const effectiveTtlMs = Math.max(1000, Number(ttlMs) || DEFAULT_ACTIVE_GEMINI_CHAT_TTL_MS);
+
+  return {
+    update(payload = {}) {
+      const rawChat = payload.chatId || payload.sourceChatId || payload.sourceUrl || payload.url || '';
+      const chatId = normalizeActiveChatId(rawChat, normalizeChatId);
+      if (!chatId) return null;
+      const incomingTitle = sanitizeGeminiTitle(payload.title || payload.sourceTitle || '');
+      const preservedTitle = (!incomingTitle && active && active.chatId === chatId) ? active.title : '';
+      const title = incomingTitle || preservedTitle || '';
+      const nowMs = Number(now());
+      const sourceUrl = `https://gemini.google.com/app/${encodeURIComponent(chatId)}`;
+      active = {
+        chatId,
+        sourceUrl,
+        title,
+        tabId: payload.tabId ?? (active && active.chatId === chatId ? active.tabId : null),
+        updatedAtMs: Number.isFinite(Number(payload.updatedAtMs)) && Number(payload.updatedAtMs) > 0
+          ? Number(payload.updatedAtMs)
+          : nowMs,
+        receivedAtMs: nowMs
+      };
+      return { ...active };
+    },
+    get() {
+      if (!active) return null;
+      const nowMs = Number(now());
+      if (nowMs - active.receivedAtMs > effectiveTtlMs) {
+        active = null;
+        return null;
+      }
+      return { ...active };
+    },
+    clear() {
+      active = null;
+    }
+  };
+}
 
 /**
  * Rough token estimator for mixed CJK/ASCII tool payloads (~1.5 tokens per CJK
@@ -66,30 +138,46 @@ function resolveSessionMeta(args, config) {
     peeked = null;
   }
 
+  let activeChat = null;
+  try {
+    if (typeof config?.getActiveGeminiChat === 'function') {
+      activeChat = config.getActiveGeminiChat();
+    }
+  } catch {
+    activeChat = null;
+  }
+
   const normalize = typeof config?.normalizeSourceChatId === 'function'
     ? config.normalizeSourceChatId
     : (v) => String(v || '').trim();
 
-  const rawSession =
-    peeked?.sourceChatId
-    || args?.sourceChatId
+  const explicitRaw =
+    args?.sourceChatId
     || args?.sourceUrl
     || extractCbChatIdFallback(args?.message);
 
+  const rawSession =
+    explicitRaw
+    || peeked?.sourceChatId
+    || activeChat?.chatId
+    || '';
+
   let sessionId = '';
   if (rawSession) {
-    sessionId = normalize(rawSession);
-    if (!sessionId) {
-      const m = /\/app\/([^/?#]+)/i.exec(String(rawSession));
-      sessionId = m ? decodeURIComponent(m[1]) : String(rawSession).trim();
-    }
+    sessionId = normalizeActiveChatId(rawSession, normalize);
   }
   if (!sessionId) {
     sessionId = 'gemini-web-unscoped';
   }
 
-  const rawTitle = String(peeked?.sourceTitle || args?.sourceTitle || args?.title || '').trim();
-  const title = /^google\s*gemini$/i.test(rawTitle) ? '' : rawTitle;
+  const explicitTitle = sanitizeGeminiTitle(args?.sourceTitle || args?.title || '');
+  const peekedTitle = (!explicitRaw || normalizeActiveChatId(peeked?.sourceChatId, normalize) === sessionId)
+    ? sanitizeGeminiTitle(peeked?.sourceTitle || '')
+    : '';
+  const activeTitle = (activeChat?.chatId && normalizeActiveChatId(activeChat.chatId, normalize) === sessionId)
+    ? sanitizeGeminiTitle(activeChat.title || '')
+    : '';
+  const title = explicitTitle || peekedTitle || activeTitle || '';
   return { sessionId, title };
 }
 

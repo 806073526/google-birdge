@@ -3,7 +3,7 @@
 > 本仓库用于让 **网页版 Gemini（Custom Connectors / 自定义 MCP）** 通过 OAuth 2.1 + Streamable HTTP 安全地远程读取、搜索和协助开发本机代码，并可选配浏览器扩展实现本地 T3 Code 任务自动回调到 Gemini 网页对话。
 >
 > **部署目录建议：**
-> 请将本仓库克隆到**白名单工作区之外**的独立目录（例如 `D:\tools\google-bridge` 或 `E:\Program\google`，不要放在 `allowedRoots` 配置的代码目录内）。`guardrails.js` 会自动把仓库根目录及 `local-dev-mcp` 目录加入受保护路径，防止远程 AI 在开发任务中误读或误改服务端配置与凭据。
+> 建议将本仓库克隆到独立目录（例如 `D:\tools\google-bridge` 或 `E:\Program\google`）。`guardrails.js` 会严格保护敏感凭据与运行时目录（`local-dev-mcp/data/`、`local-dev-mcp/logs/`、`local-dev-mcp/src/config.js`、`frpc/frpc.toml`、`.env`、`*.key`/`*.pem` 等），对 `local-dev-mcp/src` 仅开放只读读取并禁止写入，同时放行 `t3-gemini-bridge-extension/` 与 `docs/` 的正常读写。
 
 ---
 
@@ -160,10 +160,10 @@ Register-ScheduledTask -TaskName 'LocalDevMCP frpc' `
 
 ### 内置安全护栏（`local-dev-mcp/src/guardrails.js`）
 - 基于 `realpath` 严格校验所有文件读写、搜索和命令执行必须处于 `allowedRoots` 白名单目录内。
-- 自动禁止访问本仓库根目录与 `local-dev-mcp/data/` 凭据目录。
-- 自动排除敏感凭据文件：`auth-state.json`、`.env` 及 `.env.*`（放行 `.env.example` / `.env.sample` / `.env.template`）。
-- 拦截高危系统命令、递归删除、跨盘符跳转与环境变量注入；修改文件前自动生成检查点快照，支持 `list_checkpoints` / `rollback_checkpoint` 一键回滚。
-- 可选接入本机 Magpie MCP Hub（`magpie_list_tools` / `magpie_call_tool`，强制拦截 `run_code`）与本机 T3 Code 一键交接（`t3_handoff_start` / `t3_thread_*`）。
+- 严格拒绝访问敏感文件/目录：`local-dev-mcp/data/`（含 `config.json` 与运行时 `*.json`）、`local-dev-mcp/logs/`、`local-dev-mcp/src/config.js`、`frpc/frpc.toml`、`auth-state.json`、`orca-runtime.json`、`.env`/`.env.*`（放行 `.env.example` / `.env.sample` / `.env.template`）及 `*.key`/`*.pem`/`*.p12`/`*.pfx` 等凭据文件。
+- 对 `local-dev-mcp/src` 仅开放只读读取并禁止写入；放行 `t3-gemini-bridge-extension/` 与 `docs/` 的正常读写。
+- 拦截高危系统命令、递归删除、跨盘符跳转与环境变量注入；修改文件前自动生成检查点快照，支持 `list_checkpoints` / `rollback_checkpoint` 一键回滚；提供严格白名单重启工具 `restart_local_app`（仅允许 `t3-usage-tray` 与 `local-dev-mcp`）。
+- 可选接入本机 Magpie MCP Hub（`magpie_list_tools` / `magpie_call_tool`，强制拦截 `run_code`）与本机 T3 Code / Orca 编排交接（`t3_*` / `orca_*`）。
 
 ---
 

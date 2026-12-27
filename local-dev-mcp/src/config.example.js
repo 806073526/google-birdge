@@ -153,6 +153,8 @@ export function loadConfig(configOverrides = null) {
     orcaPollIntervalMs: 5000,
     orcaWaitTimeoutSeconds: 60,
     orcaMaxWaitMs: 1800000,
+    orcaFollowUpWindowMs: 900000,
+    orcaFollowUpPollMs: 15000,
 
     // T3 任务完成/等待/失败邮件通知配置（建议在 data/config.json 中填写账号与授权码）
     t3NotifyTo: null,

@@ -8,6 +8,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { registerDevTools, registerT3Tools } from '../src/tools.js';
 import {
   estimateTokensFromText,
+  createActiveGeminiChatStore,
   recordGeminiWebToolUsage,
   flushGeminiWebUsageWrites
 } from '../src/gemini-usage-logger.js';
@@ -117,5 +118,64 @@ assert.equal(line2.sessionId, 'chat-xyz');
 assert.equal(line2.title, '测试会话');
 assert.equal(line2.toolName, 'find_files');
 
+// 5. Active Gemini chat fallback (POST /local/gemini-active-chat backing store)
+let fakeClock = 1798300000000;
+const activeStore = createActiveGeminiChatStore({
+  ttlMs: 30 * 60 * 1000,
+  now: () => fakeClock
+});
+const stored1 = activeStore.update({
+  sourceUrl: 'https://gemini.google.com/app/08894afcab724d23',
+  title: '升级本地桥接服务',
+  tabId: 42
+});
+assert.equal(stored1.chatId, '08894afcab724d23');
+assert.equal(stored1.title, '升级本地桥接服务');
+
+// Updating with generic "Google Gemini" title preserves the real title for the same chatId
+const stored2 = activeStore.update({
+  chatId: '08894afcab724d23',
+  title: 'Google Gemini'
+});
+assert.equal(stored2.title, '升级本地桥接服务', '通用标题不应覆盖已同步的真实会话标题');
+
+const usageFile3 = path.join(tempRoot, 'active-chat-fallback.jsonl');
+const activeCfg = {
+  geminiWebUsageFile: usageFile3,
+  getActiveGeminiChat: () => activeStore.get()
+};
+// Tool call without explicit sourceChatId falls back to active Gemini chatId + title
+recordGeminiWebToolUsage({
+  toolName: 'read_file',
+  args: { path: sampleFile },
+  result: { content: [{ type: 'text', text: 'content' }] },
+  config: activeCfg
+});
+// Explicit sourceChatId overrides active chat
+recordGeminiWebToolUsage({
+  toolName: 't3_handoff_start',
+  args: { projectPath: tempRoot, message: 'hi', sourceChatId: 'other-chat-999' },
+  result: { content: [{ type: 'text', text: 'started' }] },
+  config: activeCfg
+});
+// After TTL expiry, falls back to gemini-web-unscoped
+fakeClock += 31 * 60 * 1000;
+assert.equal(activeStore.get(), null, '超过 TTL 后活跃会话应自动过期');
+recordGeminiWebToolUsage({
+  toolName: 'list_roots',
+  args: {},
+  result: { content: [{ type: 'text', text: 'roots' }] },
+  config: activeCfg
+});
+await flushGeminiWebUsageWrites();
+
+const activeLines = fs.readFileSync(usageFile3, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+assert.equal(activeLines.length, 3);
+assert.equal(activeLines[0].sessionId, '08894afcab724d23');
+assert.equal(activeLines[0].title, '升级本地桥接服务');
+assert.equal(activeLines[1].sessionId, 'other-chat-999');
+assert.equal(activeLines[1].title, '', '显式指定其他会话时不得误用活跃会话标题');
+assert.equal(activeLines[2].sessionId, 'gemini-web-unscoped');
+
 fs.rmSync(tempRoot, { recursive: true, force: true });
-console.log('gemini-usage-logger tests passed: token estimation, MCP wrapper, non-blocking JSONL append, silent fault tolerance');
+console.log('gemini-usage-logger tests passed: token estimation, MCP wrapper, non-blocking JSONL append, silent fault tolerance, active chat fallback + TTL');

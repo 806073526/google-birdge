@@ -239,7 +239,7 @@ export class MagpieHubClient {
       if (!safeArgs.projectPath || typeof safeArgs.projectPath !== 'string') {
         throw new Error('codegraph tools require an absolute projectPath inside allowed workspace roots.');
       }
-      const { resolved } = validatePath(safeArgs.projectPath, allowedRoots);
+      const { resolved } = validatePath(safeArgs.projectPath, allowedRoots, { access: 'read' });
       safeArgs.projectPath = resolved;
     } else if (toolName.startsWith('dbhub-mysql__')) {
       if (!this.config.magpieDbAllowWrite) {
@@ -247,23 +247,32 @@ export class MagpieHubClient {
       }
     } else if (toolName.startsWith('magpie-memory__')) {
       if (typeof safeArgs.project === 'string' && /^([A-Za-z]:[\\/]|\\\\|\/|\.\.)/.test(safeArgs.project.trim())) {
-        const { resolved } = validatePath(safeArgs.project, allowedRoots);
+        const { resolved } = validatePath(safeArgs.project, allowedRoots, { access: 'read' });
         safeArgs.project = resolved;
       }
     } else if (toolName.startsWith('fastctx__')) {
       const secretExcludes = [
         '!**/auth-state.json',
+        '!**/orca-runtime.json',
         '!**/.env',
         '!**/.env.local',
         '!**/.env.production',
         '!**/.env.development',
-        '!**/.env.test'
+        '!**/.env.test',
+        '!**/*.key',
+        '!**/*.pem',
+        '!**/*.p12',
+        '!**/*.pfx',
+        '!**/frpc.toml',
+        '!**/local-dev-mcp/data/**',
+        '!**/local-dev-mcp/logs/**',
+        '!**/local-dev-mcp/src/config.js'
       ];
       if (toolName === 'fastctx__glob') {
         if (!safeArgs.path || typeof safeArgs.path !== 'string') {
           throw new Error('fastctx__glob requires an explicit path inside allowed workspace roots.');
         }
-        const { resolved } = validatePath(safeArgs.path, allowedRoots);
+        const { resolved } = validatePath(safeArgs.path, allowedRoots, { access: 'read' });
         safeArgs.path = resolved;
         const pat = Array.isArray(safeArgs.pattern) ? [...safeArgs.pattern] : [];
         safeArgs.pattern = [...pat, ...secretExcludes];
@@ -271,7 +280,7 @@ export class MagpieHubClient {
         if (!safeArgs.path || typeof safeArgs.path !== 'string') {
           throw new Error('fastctx__grep requires an explicit path inside allowed workspace roots.');
         }
-        const { resolved } = validatePath(safeArgs.path, allowedRoots);
+        const { resolved } = validatePath(safeArgs.path, allowedRoots, { access: 'read' });
         safeArgs.path = resolved;
         const globs = Array.isArray(safeArgs.glob) ? [...safeArgs.glob] : [];
         safeArgs.glob = [...globs, ...secretExcludes];

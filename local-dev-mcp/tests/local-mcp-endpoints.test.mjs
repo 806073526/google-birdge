@@ -77,10 +77,12 @@ for (const name of cloudOrcaTools) {
 }
 assert.ok(publicTools.includes('read_file') && publicTools.includes('magpie_call_tool'), '公共端点仍保留开发与 Magpie 代理工具');
 assert.ok(publicTools.includes('send_reminder_email'), '公共端点暴露 send_reminder_email 工具');
+assert.ok(publicTools.includes('restart_local_app'), '公共端点暴露白名单重启工具 restart_local_app');
 assert.ok(!localTools.includes('send_reminder_email'), 'send_reminder_email 不应出现在 /local/mcp');
+assert.ok(!localTools.includes('restart_local_app'), 'restart_local_app 不应出现在 /local/mcp');
 assert.ok(!publicTools.includes('t3_reply_web'), 't3_reply_web 仅给本机 AI 使用，不应暴露在公网 /mcp');
 assert.ok(!publicTools.some((name) => /delete|archive/i.test(name)), '不得暴露任何 delete / archive 工具');
-assert.equal(publicTools.length, 31, '公共端点保留云端 Gemini 使用的 31 个工具（含 6 个 t3_* 与 5 个 orca_*）');
+assert.equal(publicTools.length, 32, '公共端点保留云端 Gemini 使用的 32 个工具（含 6 个 t3_*、5 个 orca_* 与 restart_local_app）');
 assert.equal(localTools.length, 1, '本机端点仅暴露一个回推工具');
 
 // 回归：拆分入口后 t3_thread_list / t3_handoff_start 的闭包仍须拿到 allowedRoots，
@@ -125,4 +127,4 @@ assert.ok(
 );
 
 fs.rmSync(tempRoot, { recursive: true, force: true });
-console.log('local mcp endpoint tests passed: /local/mcp exposes only t3_reply_web, public endpoint exposes 31 cloud Gemini tools');
+console.log('local mcp endpoint tests passed: /local/mcp exposes only t3_reply_web, public endpoint exposes 32 cloud Gemini tools');

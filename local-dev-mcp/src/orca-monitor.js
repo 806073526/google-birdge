@@ -18,6 +18,8 @@ const MAX_MESSAGE_CHARS = 1100;
 const DEFAULT_POLL_MS = 5000;
 const DEFAULT_WAIT_STEP_SECONDS = 60;
 const DEFAULT_MAX_WAIT_MS = 30 * 60 * 1000;
+const DEFAULT_FOLLOW_UP_WINDOW_MS = 15 * 60 * 1000;
+const DEFAULT_FOLLOW_UP_POLL_MS = 15000;
 
 const WORKING_STATES = new Set(['working', 'running', 'starting', 'queued', 'preparing', 'busy']);
 const WAITING_STATES = new Set(['waiting', 'needs_input', 'needs_you', 'blocked', 'permission', 'interrupted']);
@@ -49,6 +51,15 @@ export function buildOrcaSummary(entries, fallbackText = '') {
   }
   if (assistantMessages.length === 0) return '(no assistant reply)';
   return truncateText(assistantMessages.join('\n\n'), MAX_SUMMARY_CHARS);
+}
+
+function extractLastAssistantText(entries, fallbackText = '') {
+  const assistantMessages = (Array.isArray(entries) ? entries : [])
+    .filter((m) => m && m.role === 'assistant' && typeof m.text === 'string' && m.text.trim());
+  if (assistantMessages.length > 0) {
+    return assistantMessages[assistantMessages.length - 1].text;
+  }
+  return String(fallbackText || '').trim();
 }
 
 function hashText(text) {
@@ -160,6 +171,39 @@ export class OrcaNotificationMonitor {
     return this.recentEvents.map((event) => ({ ...event }));
   }
 
+  _now() {
+    return typeof this.config.now === 'function' ? Number(this.config.now()) : Date.now();
+  }
+
+  _getFollowUpWindowMs() {
+    if (this.config.orcaFollowUpWindowMs !== undefined) {
+      return Math.max(0, Number(this.config.orcaFollowUpWindowMs) || 0);
+    }
+    return DEFAULT_FOLLOW_UP_WINDOW_MS;
+  }
+
+  _getFollowUpPollMs() {
+    if (this.config.orcaFollowUpPollMs !== undefined) {
+      return Math.max(0, Number(this.config.orcaFollowUpPollMs) || 0);
+    }
+    return DEFAULT_FOLLOW_UP_POLL_MS;
+  }
+
+  getActiveCounts() {
+    const nowMs = this._now();
+    let pending = 0;
+    let watching = 0;
+    for (const entry of Object.values(this.state.tracked || {})) {
+      if (!entry || typeof entry !== 'object') continue;
+      if (entry.pendingTurn) {
+        pending += 1;
+      } else if (entry.followUpWatch && Number(entry.followUpWatch.expiresAtMs || 0) > nowMs) {
+        watching += 1;
+      }
+    }
+    return { pending, watching };
+  }
+
   _publishEvent(event) {
     this.recentEvents.push(event);
     if (this.recentEvents.length > MAX_RECENT_EVENTS) {
@@ -246,8 +290,9 @@ export class OrcaNotificationMonitor {
     this.saveState();
   }
 
-  _buildLocalEvent(entry, { turnId, status, summary }) {
-    const now = new Date();
+  _buildLocalEvent(entry, { turnId, status, summary, isFollowUp = false }) {
+    const nowMs = this._now();
+    const now = new Date(nowMs);
     const sessionId = entry.sessionId;
     const sourceUrl = String(entry.sourceUrl || '');
     const sourceChatId = String(entry.sourceChatId || '');
@@ -267,11 +312,13 @@ export class OrcaNotificationMonitor {
       title: entry.title || entry.groupName || entry.botName || sessionId,
       status,
       time: formatLocalTime(now),
+      createdAtMs: nowMs,
       summary: summary || '(no assistant reply)',
       sourceOrigin: entry.sourceOrigin || 'explicit',
       sourceUrl,
       sourceChatId,
       conversationId: sourceChatId,
+      ...(isFollowUp ? { followUp: true } : {}),
       ...(entry.sourceTitle ? { sourceTitle: String(entry.sourceTitle) } : {})
     };
   }
@@ -341,13 +388,14 @@ export class OrcaNotificationMonitor {
       ambiguousSource: resolvedAmbiguous,
       trackedAt: existing.trackedAt || now,
       updatedAt: now,
+      followUpWatch: null,
       pendingTurn: resolvedAmbiguous
         ? null
         : {
             turnId,
             requestId: requestId || null,
             method: method || '',
-            dispatchedAtMs: Date.now(),
+            dispatchedAtMs: this._now(),
             observedWorking: false,
             baselineUpdatedAt: Number(baselineUpdatedAt) || 0,
             baselineAssistantCount: Number(baselineAssistantCount) || 0,
@@ -365,13 +413,14 @@ export class OrcaNotificationMonitor {
     return entry;
   }
 
-  async _completeTurn(sessionId, turnId, status, { entries = null, fallbackText = '' } = {}) {
+  async _completeTurn(sessionId, turnId, status, { entries = null, fallbackText = '', placeUpdatedAt = null, isFollowUp = false } = {}) {
     const entry = this.state.tracked[sessionId];
     if (!entry) return false;
     if (this._isTurnAlreadyNotified(entry, turnId)) return false;
 
     // Strict fail-closed guard: never emit a callback without explicit sourceChatId + sourceUrl.
     if (!this._hasStrictSourceBinding(entry)) {
+      entry.followUpWatch = null;
       this._markTurnNotified(entry, turnId, status, null, 'missing-or-ambiguous-source');
       auditLog({
         event: 'orca_local_event_skipped',
@@ -384,17 +433,51 @@ export class OrcaNotificationMonitor {
     }
 
     let finalEntries = entries;
-    if (!finalEntries) {
-      try {
-        const readRes = await getOrcaAgentRead(sessionId, this.config, { limit: 8 });
+    let resolvedUpdatedAt = placeUpdatedAt;
+    let resolvedFallbackText = fallbackText;
+    if (!finalEntries || resolvedUpdatedAt === null) {
+      const [showRes, readRes] = await Promise.all([
+        resolvedUpdatedAt === null ? getOrcaAgentShow(sessionId, this.config).catch(() => null) : Promise.resolve(null),
+        !finalEntries ? getOrcaAgentRead(sessionId, this.config, { limit: 8 }).catch(() => null) : Promise.resolve(null)
+      ]);
+      const place = Array.isArray(showRes?.places) ? showRes.places[0] : null;
+      if (!finalEntries) {
         finalEntries = Array.isArray(readRes?.entries) ? readRes.entries : [];
-      } catch {
-        finalEntries = [];
+      }
+      if (resolvedUpdatedAt === null) {
+        resolvedUpdatedAt = Number(place?.updatedAt || 0);
+      }
+      if (!resolvedFallbackText && place?.lastAssistantMessage) {
+        resolvedFallbackText = place.lastAssistantMessage;
       }
     }
 
-    const summary = buildOrcaSummary(finalEntries, fallbackText);
-    const localEvent = this._buildLocalEvent(entry, { turnId, status, summary });
+    const summary = buildOrcaSummary(finalEntries, resolvedFallbackText);
+    const lastAssistantText = extractLastAssistantText(finalEntries, resolvedFallbackText);
+    const replyFingerprint = hashText(lastAssistantText || summary);
+    const summaryHash = hashText(summary);
+    const localEvent = this._buildLocalEvent(entry, { turnId, status, summary, isFollowUp });
+
+    const windowMs = this._getFollowUpWindowMs();
+    if (status === 'completed' && windowMs > 0) {
+      const nowMs = this._now();
+      const prevWatch = entry.followUpWatch || null;
+      entry.followUpWatch = {
+        baseTurnId: isFollowUp ? (prevWatch?.baseTurnId || turnId) : turnId,
+        followUpCount: isFollowUp ? ((Number(prevWatch?.followUpCount) || 0) + 1) : 0,
+        startedAtMs: isFollowUp ? (Number(prevWatch?.startedAtMs) || nowMs) : nowMs,
+        refreshedAtMs: nowMs,
+        expiresAtMs: nowMs + windowMs,
+        lastPolledAtMs: nowMs,
+        observedWorking: false,
+        lastPushedUpdatedAt: Number(resolvedUpdatedAt) || 0,
+        lastPushedFingerprint: replyFingerprint,
+        lastPushedSummaryHash: summaryHash
+      };
+    } else {
+      entry.followUpWatch = null;
+    }
+
     this._markTurnNotified(entry, turnId, status, localEvent.eventId);
 
     serverLog('info', 'Publishing local Orca callback event', {
@@ -402,7 +485,8 @@ export class OrcaNotificationMonitor {
       turnId,
       status,
       sourceChatId: entry.sourceChatId,
-      sourceOrigin: entry.sourceOrigin
+      sourceOrigin: entry.sourceOrigin,
+      ...(isFollowUp ? { followUp: true } : {})
     });
     auditLog({
       event: 'orca_local_event_published',
@@ -410,7 +494,8 @@ export class OrcaNotificationMonitor {
       turnId,
       status,
       eventId: localEvent.eventId,
-      sourceOrigin: entry.sourceOrigin
+      sourceOrigin: entry.sourceOrigin,
+      ...(isFollowUp ? { followUp: true } : {})
     });
     this._publishEvent(localEvent);
     return true;
@@ -475,19 +560,22 @@ export class OrcaNotificationMonitor {
   }
 
   async _scanOnce() {
-    const entries = Object.values(this.state.tracked).filter((e) => e && e.pendingTurn);
-    if (entries.length === 0) return;
+    const allTracked = Object.values(this.state.tracked || {}).filter(Boolean);
+    const pendingEntries = allTracked.filter((e) => e.pendingTurn);
+    const watchEntries = allTracked.filter((e) => !e.pendingTurn && e.followUpWatch);
+    if (pendingEntries.length === 0 && watchEntries.length === 0) return;
 
     const maxWaitMs = Number(this.config.orcaMaxWaitMs) > 0
       ? Number(this.config.orcaMaxWaitMs)
       : DEFAULT_MAX_WAIT_MS;
 
-    for (const entry of entries) {
+    for (const entry of pendingEntries) {
       if (this.stopped) return;
       const pending = entry.pendingTurn;
       if (!pending) continue;
 
       if (!this._hasStrictSourceBinding(entry)) {
+        entry.followUpWatch = null;
         this._markTurnNotified(entry, pending.turnId, 'skipped', null, 'missing-or-ambiguous-source');
         continue;
       }
@@ -504,7 +592,7 @@ export class OrcaNotificationMonitor {
       }
 
       // Expire stale pending turns past ceiling
-      if (Date.now() - (pending.dispatchedAtMs || 0) > maxWaitMs) {
+      if (this._now() - (pending.dispatchedAtMs || 0) > maxWaitMs) {
         entry.pendingTurn = null;
         entry.updatedAt = nowIso();
         this.saveState();
@@ -555,7 +643,102 @@ export class OrcaNotificationMonitor {
 
       await this._completeTurn(entry.sessionId, pending.turnId, mappedStatus, {
         entries: msgEntries,
-        fallbackText: place?.lastAssistantMessage || ''
+        fallbackText: place?.lastAssistantMessage || '',
+        placeUpdatedAt: updatedAt
+      });
+    }
+
+    const followUpPollMs = this._getFollowUpPollMs();
+    for (const entry of watchEntries) {
+      if (this.stopped) return;
+      const watch = entry.followUpWatch;
+      if (!watch || entry.pendingTurn) continue;
+
+      if (!this._hasStrictSourceBinding(entry)) {
+        entry.followUpWatch = null;
+        entry.updatedAt = nowIso();
+        this.saveState();
+        continue;
+      }
+
+      const nowMs = this._now();
+      if (nowMs >= Number(watch.expiresAtMs || 0)) {
+        entry.followUpWatch = null;
+        entry.updatedAt = nowIso();
+        this.saveState();
+        serverLog('info', 'Orca follow-up watch window expired; releasing watcher', {
+          sessionId: entry.sessionId,
+          followUpCount: Number(watch.followUpCount) || 0
+        });
+        continue;
+      }
+
+      if (followUpPollMs > 0 && watch.lastPolledAtMs && (nowMs - watch.lastPolledAtMs) < followUpPollMs) {
+        continue;
+      }
+      watch.lastPolledAtMs = nowMs;
+
+      let showRes = null;
+      let readRes = null;
+      try {
+        [showRes, readRes] = await Promise.all([
+          getOrcaAgentShow(entry.sessionId, this.config).catch(() => null),
+          getOrcaAgentRead(entry.sessionId, this.config, { limit: 8 }).catch(() => null)
+        ]);
+      } catch {
+        continue;
+      }
+
+      const place = Array.isArray(showRes?.places) ? showRes.places[0] : null;
+      const rawState = String(readRes?.state || place?.state || '').toLowerCase();
+      if (WORKING_STATES.has(rawState)) {
+        if (!watch.observedWorking) {
+          watch.observedWorking = true;
+          this.saveState();
+        }
+        continue;
+      }
+
+      const mappedStatus = mapAgentStateToStatus(rawState);
+      if (!mappedStatus) continue;
+
+      const msgEntries = Array.isArray(readRes?.entries) ? readRes.entries : [];
+      const fallbackText = place?.lastAssistantMessage || '';
+      const lastAssistantText = extractLastAssistantText(msgEntries, fallbackText);
+      const summary = buildOrcaSummary(msgEntries, fallbackText);
+      const replyFingerprint = lastAssistantText ? hashText(lastAssistantText) : '';
+      const summaryHash = hashText(summary);
+      const updatedAt = Number(place?.updatedAt || 0);
+
+      // Dedupe: never push the same reply content twice.
+      if (
+        !replyFingerprint
+        || replyFingerprint === watch.lastPushedFingerprint
+        || summaryHash === watch.lastPushedSummaryHash
+      ) {
+        continue;
+      }
+
+      const updatedAtAdvanced = updatedAt > 0 && (
+        !watch.lastPushedUpdatedAt || updatedAt > watch.lastPushedUpdatedAt
+      );
+      const hasNewFollowUpReply = Boolean(
+        watch.observedWorking
+        || updatedAtAdvanced
+        || (updatedAt === 0 && Number(watch.lastPushedUpdatedAt || 0) === 0)
+      );
+      if (!hasNewFollowUpReply) continue;
+
+      entry.turnCount = (Number(entry.turnCount) || 0) + 1;
+      const nextSeq = (Number(watch.followUpCount) || 0) + 1;
+      const baseTurnId = watch.baseTurnId || entry.lastNotifiedTurnId || entry.sessionId;
+      const followUpTurnId = `${baseTurnId}:followup:${nextSeq}:${replyFingerprint}`;
+
+      await this._completeTurn(entry.sessionId, followUpTurnId, mappedStatus, {
+        entries: msgEntries,
+        fallbackText,
+        placeUpdatedAt: updatedAt,
+        isFollowUp: true
       });
     }
   }

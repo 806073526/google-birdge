@@ -5,15 +5,21 @@ import {
   cleanupLocalTestPendingRecords,
   consumePendingCallbackRecord,
   deletePendingCallbackRecord,
+  filterUnconsumedCatchUpEvents,
   finalizeStalePendingClaimsRecord,
   getAutoContinueState,
   getBridgeState,
+  getConsumedPendingKeys,
   getPendingCallbacks,
+  getSeenEventIds,
   getSettings,
+  getSseHeartbeatTimeoutMs,
   getThreadCounts,
   getThreadRoutes,
   isPendingCallbackConsumed,
+  isSseHeartbeatTimedOut,
   markSeenEvent,
+  markSeenEventsBatch,
   mergeRecentEvents,
   recordAutoContinueResult,
   recordThreadRoute,
@@ -74,7 +80,12 @@ let patrolRunning = false;
 let patrolStartedAt = 0;
 let inFlightDeliveries = new Set();
 let lastHeartbeatAt = 0;
+let lastServerHeartbeatAt = 0;
 let lastSessionHintAt = 0;
+let lastActiveChatSyncedKey = '';
+let lastActiveChatSyncedAt = 0;
+let serverRunningTasks = { total: 0, t3: 0, orca: 0, orcaWatching: 0, jobs: 0 };
+const localDispatchedTasks = new Map();
 let recentDebugLogs = [];
 let debugPushTimer = null;
 let deliveringLock = Promise.resolve();
@@ -642,20 +653,176 @@ async function configureOffscreen() {
   }
 }
 
-async function fetchRecentEvents() {
+async function fetchRecentEvents({ sinceMs = 0, afterEventId = '' } = {}) {
   const settings = await getSettings();
   if (!settings.localEventToken) return [];
   const base = String(settings.serverUrl || 'http://127.0.0.1:18080').replace(/\/+$/, '');
-  const response = await fetch(`${base}/local/t3-events/recent`, {
+  const params = new URLSearchParams();
+  if (Number(sinceMs) > 0) params.set('since', String(Math.floor(Number(sinceMs))));
+  if (afterEventId) params.set('afterEventId', String(afterEventId));
+  const qs = params.toString();
+  const response = await fetch(`${base}/local/t3-events/recent${qs ? `?${qs}` : ''}`, {
     method: 'GET',
     headers: { 'X-Local-Token': settings.localEventToken },
     cache: 'no-store'
   });
   if (!response.ok) throw new Error(`recent HTTP ${response.status}`);
   const data = await response.json();
+  if (data?.runningTasks && typeof data.runningTasks === 'object') {
+    serverRunningTasks = {
+      total: Number(data.runningTasks.total) || 0,
+      t3: Number(data.runningTasks.t3) || 0,
+      orca: Number(data.runningTasks.orca) || 0,
+      orcaWatching: Number(data.runningTasks.orcaWatching) || 0,
+      jobs: Number(data.runningTasks.jobs) || 0
+    };
+  }
   const events = Array.isArray(data.events) ? data.events : [];
   await mergeRecentEvents(events);
   return events;
+}
+
+async function fetchServerBridgeStatus() {
+  try {
+    const settings = await getSettings();
+    if (!settings.localEventToken) return null;
+    const base = String(settings.serverUrl || 'http://127.0.0.1:18080').replace(/\/+$/, '');
+    const response = await fetch(`${base}/local/bridge-status`, {
+      method: 'GET',
+      headers: { 'X-Local-Token': settings.localEventToken },
+      cache: 'no-store'
+    });
+    if (!response.ok) return null;
+    const data = await response.json();
+    if (data?.runningTasks && typeof data.runningTasks === 'object') {
+      serverRunningTasks = {
+        total: Number(data.runningTasks.total) || 0,
+        t3: Number(data.runningTasks.t3) || 0,
+        orca: Number(data.runningTasks.orca) || 0,
+        orcaWatching: Number(data.runningTasks.orcaWatching) || 0,
+        jobs: Number(data.runningTasks.jobs) || 0
+      };
+    }
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+async function forceSseReconnect(reason = 'heartbeat-timeout') {
+  const nowMs = Date.now();
+  const bridge = await getBridgeState().catch(() => ({ disconnectedAt: 0 }));
+  await setBridgeState({
+    disconnectedAt: bridge.disconnectedAt > 0 ? bridge.disconnectedAt : nowMs
+  }).catch(() => {});
+  sseStatus = {
+    state: 'reconnecting',
+    message: reason === 'heartbeat-timeout' ? 'SSE 心跳超时，正在自动重连…' : 'SSE 正在重连…',
+    at: nowMs,
+    reason
+  };
+  broadcastBridgeStatusToGeminiTabs().catch(() => {});
+  try {
+    await ensureOffscreen();
+    await chrome.runtime.sendMessage({ target: 'offscreen', type: 'reconnect', reason });
+  } catch {
+    await configureOffscreen().catch(() => {});
+  }
+}
+
+function pruneLocalDispatchedTasks(nowMs = Date.now()) {
+  const maxAgeMs = 30 * 60 * 1000;
+  for (const [key, startedAt] of localDispatchedTasks.entries()) {
+    if (nowMs - startedAt > maxAgeMs) localDispatchedTasks.delete(key);
+  }
+}
+
+async function buildBridgeStatusSummaryForTab(tabId, tabUrl = '') {
+  pruneLocalDispatchedTasks();
+  const [resolved, pendingList] = await Promise.all([
+    resolveBoundGeminiTab(),
+    getPendingCallbacks()
+  ]);
+  const liveUrl = tabUrl || (tabId && Number(resolved.tab?.id) === Number(tabId) ? (resolved.tab?.url || '') : '');
+  const currentChatId = extractChatId(liveUrl || '');
+  const bound = Boolean(resolved.tab?.id && tabId !== undefined && tabId !== null && Number(resolved.tab.id) === Number(tabId));
+  const pendingCount = Array.isArray(pendingList) ? pendingList.length : 0;
+  const serverTotal = Number(serverRunningTasks.total) || 0;
+  const localTotal = localDispatchedTasks.size;
+  const runningTasksCount = Math.max(serverTotal, localTotal);
+  return {
+    sseStatus: {
+      state: sseStatus?.state || 'disconnected',
+      message: sseStatus?.message || '未连接',
+      at: Number(sseStatus?.at) || 0
+    },
+    bound,
+    boundTabId: resolved.tab?.id ?? null,
+    boundTabUrl: resolved.settings?.boundTabUrl || '',
+    currentChatId,
+    pendingCount,
+    runningTasksCount,
+    runningTasksDetail: {
+      t3: Number(serverRunningTasks.t3) || 0,
+      orca: Number(serverRunningTasks.orca) || 0,
+      orcaWatching: Number(serverRunningTasks.orcaWatching) || 0,
+      jobs: Number(serverRunningTasks.jobs) || 0,
+      pending: pendingCount
+    }
+  };
+}
+
+async function broadcastBridgeStatusToGeminiTabs() {
+  try {
+    const tabs = await queryAllGeminiTabs();
+    if (tabs.length === 0) return;
+    for (const tab of tabs) {
+      const summary = await buildBridgeStatusSummaryForTab(tab.id, tab.url || '');
+      chrome.tabs.sendMessage(tab.id, {
+        type: 't3-bridge-status-update',
+        summary
+      }).catch(() => {});
+    }
+  } catch {
+    // Best-effort UI sync.
+  }
+}
+
+async function pushActiveGeminiChatToServer({ url = '', chatId = '', title = '', tabId = null, force = false } = {}) {
+  try {
+    const settings = await getSettings();
+    if (!settings.localEventToken) return false;
+    const normalizedUrl = normalizeChatUrl(url || '');
+    const resolvedChatId = String(chatId || extractChatId(normalizedUrl || url || '')).trim();
+    if (!resolvedChatId) return false;
+    const cleanTitle = cleanTabTitle(title || '') || '';
+    const dedupeKey = `${resolvedChatId}|${cleanTitle}`;
+    const nowMs = Date.now();
+    if (!force && dedupeKey === lastActiveChatSyncedKey && (nowMs - lastActiveChatSyncedAt) < 30000) {
+      return true;
+    }
+    lastActiveChatSyncedKey = dedupeKey;
+    lastActiveChatSyncedAt = nowMs;
+    const base = String(settings.serverUrl || 'http://127.0.0.1:18080').replace(/\/+$/, '');
+    const res = await fetch(`${base}/local/gemini-active-chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/plain;charset=UTF-8',
+        'X-Local-Token': settings.localEventToken
+      },
+      body: JSON.stringify({
+        chatId: resolvedChatId,
+        sourceUrl: normalizedUrl || `https://gemini.google.com/app/${encodeURIComponent(resolvedChatId)}`,
+        title: cleanTitle,
+        tabId: tabId ?? null,
+        updatedAtMs: nowMs
+      }),
+      cache: 'no-store'
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 async function waitForTabEditorReady(tabId, targetChatUrl, timeoutMs = 6000) {
@@ -712,6 +879,13 @@ async function pushSessionHintToServer(url, title, meta = {}) {
       }),
       cache: 'no-store'
     });
+    if (meta?.active !== false && extractChatId(parsed.href)) {
+      pushActiveGeminiChatToServer({
+        url: parsed.href,
+        title: normalizedTitle,
+        tabId: meta?.tabId ?? null
+      }).catch(() => {});
+    }
   } catch {
     // Hint is best-effort; the dispatched event still carries its own sourceUrl.
   }
@@ -873,6 +1047,7 @@ async function refreshPendingIndicators(pendingOverride = null) {
   await updateBadge(list);
   await syncPatrolTimer(list);
   await notifyPendingUi(list);
+  broadcastBridgeStatusToGeminiTabs().catch(() => {});
   pushDebugStateToServer().catch(() => {});
   return list;
 }
@@ -1302,10 +1477,12 @@ async function rejectLocalTestForUnboundTarget(event, resolved) {
 
 async function handleIncomingEvent(event) {
   if (!event || !event.eventId) return;
+  if (event.threadId) localDispatchedTasks.delete(String(event.threadId));
   const fresh = await markSeenEvent(event.eventId);
   if (!fresh) return;
   await mergeRecentEvents([event]);
   await dispatchEventToBoundTab(event);
+  broadcastBridgeStatusToGeminiTabs().catch(() => {});
 }
 
 async function readBoundSessionInfo(tab) {
@@ -1332,6 +1509,8 @@ async function readBoundSessionInfo(tab) {
 async function handleDispatched(payload) {
   const threadId = payload?.threadId;
   if (!threadId) return;
+  localDispatchedTasks.set(String(threadId), Date.now());
+  broadcastBridgeStatusToGeminiTabs().catch(() => {});
   const routes = await getThreadRoutes();
   const existing = routes && typeof routes === 'object' ? routes[threadId] : null;
   if (existing?.targetChatUrl) {
@@ -1369,28 +1548,69 @@ async function handleDispatched(payload) {
   }
 }
 
-async function pullRecentAndProcess() {
+async function pullMissedEvents(disconnectedAt = 0) {
   try {
-    const events = await fetchRecentEvents();
-    for (const event of events) {
+    const sinceMs = disconnectedAt > 0 ? Math.max(0, disconnectedAt - 60000) : 0;
+    const events = await fetchRecentEvents({ sinceMs });
+    if (!Array.isArray(events) || events.length === 0) return 0;
+    const [seenEventIds, consumedPendingKeys, pendingCallbacks] = await Promise.all([
+      getSeenEventIds(),
+      getConsumedPendingKeys(),
+      getPendingCallbacks()
+    ]);
+    const unconsumed = filterUnconsumedCatchUpEvents(events, {
+      seenEventIds,
+      consumedPendingKeys,
+      pendingCallbacks,
+      sinceMs: disconnectedAt > 0 ? disconnectedAt : 0
+    });
+    for (const event of unconsumed) {
       await handleIncomingEvent(event);
     }
+    return unconsumed.length;
   } catch {
     // Reconnect will retry; recent events stay available on the server.
+    return 0;
   }
 }
 
 async function syncAfterConnected() {
   const bridge = await getBridgeState();
+  const nowMs = Date.now();
+  lastServerHeartbeatAt = nowMs;
   await reinjectAllGeminiTabs({ force: false });
   await reportAllGeminiSessionHints('sse-connected');
-  if (!bridge.everConnected) {
-    await setBridgeState({ everConnected: true, disconnectedAt: 0 });
+  await fetchServerBridgeStatus();
+  if (!bridge.everConnected && !bridge.disconnectedAt) {
+    try {
+      const existing = await fetchRecentEvents();
+      await markSeenEventsBatch(existing.map((ev) => ev?.eventId).filter(Boolean));
+    } catch {
+      // Seed is best-effort.
+    }
+    await setBridgeState({
+      everConnected: true,
+      disconnectedAt: 0,
+      lastConnectedAt: nowMs,
+      lastServerHeartbeatAt: nowMs
+    });
+    await broadcastBridgeStatusToGeminiTabs();
     pushDebugStateToServer({ force: true, includeLiveTab: true }).catch(() => {});
     return;
   }
-  await pullRecentAndProcess();
+  const caughtUp = await pullMissedEvents(bridge.disconnectedAt || 0);
+  await setBridgeState({
+    everConnected: true,
+    disconnectedAt: 0,
+    lastConnectedAt: nowMs,
+    lastServerHeartbeatAt: nowMs,
+    lastCatchUpAt: nowMs
+  });
+  if (caughtUp > 0) {
+    await appendDebugLog('sse-catchup', { caughtUp, disconnectedAt: bridge.disconnectedAt || 0 });
+  }
   await refreshPendingIndicators();
+  await broadcastBridgeStatusToGeminiTabs();
   pushDebugStateToServer({ force: true, includeLiveTab: true }).catch(() => {});
 }
 
@@ -2135,11 +2355,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
   if (message.target === 'background' && message.type === 'sse-heartbeat') {
-    lastHeartbeatAt = Date.now();
+    const nowMs = Date.now();
+    lastHeartbeatAt = nowMs;
+    const isServerPing = message.source === 'sse-ping' || message.source === 'sse-connected';
+    if (isServerPing) {
+      lastServerHeartbeatAt = nowMs;
+    }
     sendResponse({ ok: true });
     enqueueTask(async () => {
+      if (!isServerPing && sseStatus?.state === 'connected') {
+        const lastPing = Math.max(lastServerHeartbeatAt, Number(message.lastStreamActivityAt) || 0);
+        if (lastPing > 0 && isSseHeartbeatTimedOut(lastPing, Date.now(), getSseHeartbeatTimeoutMs() + 5000)) {
+          await appendDebugLog('sse-heartbeat-timeout', { silentMs: Date.now() - lastPing });
+          await forceSseReconnect('heartbeat-timeout');
+          return;
+        }
+      }
       if (Date.now() - lastSessionHintAt >= 25000) {
         await reportAllGeminiSessionHints('heartbeat');
+      }
+      if (isServerPing) {
+        await fetchServerBridgeStatus();
+        await broadcastBridgeStatusToGeminiTabs();
       }
       const pending = await getPendingCallbacks();
       if (Array.isArray(pending) && pending.length > 0) {
@@ -2244,9 +2481,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     sseStatus = message.status;
     sendResponse({ ok: true });
     if (message.status?.state === 'connected' && previousState !== 'connected') {
+      lastServerHeartbeatAt = Date.now();
       enqueueTask(() => syncAfterConnected());
+    } else if (message.status?.state && message.status.state !== 'connected') {
+      enqueueTask(async () => {
+        const bridge = await getBridgeState();
+        if (bridge.everConnected && !bridge.disconnectedAt) {
+          await setBridgeState({ disconnectedAt: Date.now() });
+        }
+        await broadcastBridgeStatusToGeminiTabs();
+      });
     }
     return false;
+  }
+  if (message.target === 'background' && message.type === 'get-bridge-status-summary') {
+    (async () => {
+      if (sseStatus?.state === 'connected') {
+        await fetchServerBridgeStatus();
+      }
+      const summary = await buildBridgeStatusSummaryForTab(sender.tab?.id, message.url || sender.tab?.url || '');
+      return { ok: true, summary };
+    })()
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
   }
   if (message.target === 'background' && message.type === 'get-state') {
     Promise.all([

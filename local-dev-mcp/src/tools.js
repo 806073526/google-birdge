@@ -33,6 +33,7 @@ import {
   getOrcaAgentShow,
   getOrcaAgentRead
 } from './orca-bridge.js';
+import { ALLOWED_RESTART_APPS, restartLocalApp } from './local-app-restart.js';
 
 let sharedMagpieClient = null;
 let t3Monitor = null;
@@ -219,7 +220,7 @@ export function registerDevTools(rawServer, config) {
     },
     async ({ path: dirPath, depth = 1, includeHidden = false, limit = 200 }, extra) =>
       audited('list_directory', dirPath, extra, async () => {
-        const { resolved } = validatePath(dirPath, allowedRoots);
+        const { resolved } = validatePath(dirPath, allowedRoots, { access: 'read' });
         const stat = fs.statSync(resolved);
         if (!stat.isDirectory()) {
           return textResult(`Error: "${resolved}" is not a directory.`, true);
@@ -245,6 +246,7 @@ export function registerDevTools(rawServer, config) {
             }
             if (!includeHidden && ent.name.startsWith('.')) continue;
             const full = path.join(currentDir, ent.name);
+            if (isProtectedPath(full, { access: 'read' })) continue;
             let meta = '';
             if (ent.isFile()) {
               try {
@@ -283,7 +285,7 @@ export function registerDevTools(rawServer, config) {
     },
     async ({ rootPath, pattern = '*', maxResults = 100 }, extra) =>
       audited('find_files', `${rootPath} (${pattern})`, extra, async () => {
-        const { resolved } = validatePath(rootPath, allowedRoots);
+        const { resolved } = validatePath(rootPath, allowedRoots, { access: 'read' });
         if (!fs.statSync(resolved).isDirectory()) {
           return textResult(`Error: "${resolved}" is not a directory.`, true);
         }
@@ -303,13 +305,13 @@ export function registerDevTools(rawServer, config) {
           }
           for (const ent of entries) {
             if (results.length >= maxResults) break;
+            const full = path.join(dir, ent.name);
+            if (isProtectedPath(full, { access: 'read' })) continue;
             if (ent.isDirectory()) {
               if (!SKIP_DIRS.has(ent.name)) {
-                queue.push(path.join(dir, ent.name));
+                queue.push(full);
               }
             } else if (ent.isFile()) {
-              const full = path.join(dir, ent.name);
-              if (isProtectedPath(full)) continue;
               const matched = useGlob
                 ? matchSimpleGlob(ent.name, pattern)
                 : ent.name.toLowerCase().includes(lowerSub);
@@ -342,7 +344,7 @@ export function registerDevTools(rawServer, config) {
     },
     async ({ rootPath, query, isRegex = false, caseSensitive = false, fileExtension, maxMatches = 60 }, extra) =>
       audited('search_code', `${rootPath} :: ${query}`, extra, async () => {
-        const { resolved } = validatePath(rootPath, allowedRoots);
+        const { resolved } = validatePath(rootPath, allowedRoots, { access: 'read' });
         if (!fs.statSync(resolved).isDirectory()) {
           return textResult(`Error: "${resolved}" is not a directory.`, true);
         }
@@ -374,6 +376,7 @@ export function registerDevTools(rawServer, config) {
           for (const ent of entries) {
             if (matches.length >= maxMatches) break;
             const full = path.join(dir, ent.name);
+            if (isProtectedPath(full, { access: 'read' })) continue;
             if (ent.isDirectory()) {
               if (!SKIP_DIRS.has(ent.name)) {
                 queue.push(full);
@@ -381,7 +384,6 @@ export function registerDevTools(rawServer, config) {
               continue;
             }
             if (!ent.isFile()) continue;
-            if (isProtectedPath(full)) continue;
             if (extNorm && path.extname(ent.name).toLowerCase() !== extNorm) continue;
 
             filesScanned += 1;
@@ -426,7 +428,7 @@ export function registerDevTools(rawServer, config) {
     },
     async ({ path: filePath, startLine = 1, endLine }, extra) =>
       audited('read_file', filePath, extra, async () => {
-        const { resolved } = validatePath(filePath, allowedRoots);
+        const { resolved } = validatePath(filePath, allowedRoots, { access: 'read' });
         if (!fs.existsSync(resolved)) {
           return textResult(`Error: File not found: ${resolved}`, true);
         }
@@ -540,7 +542,7 @@ export function registerDevTools(rawServer, config) {
     },
     async ({ repoPath, action, ref, filePath, limit = 15 }, extra) =>
       audited('git_info', `${repoPath} :: ${action}`, extra, async () => {
-        const { resolved } = validatePath(repoPath, allowedRoots);
+        const { resolved } = validatePath(repoPath, allowedRoots, { access: 'read' });
         if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
           return textResult(`Error: Repository directory not found: ${resolved}`, true);
         }
@@ -548,7 +550,7 @@ export function registerDevTools(rawServer, config) {
           return textResult('Error: Invalid ref starting with "-".', true);
         }
         if (filePath) {
-          validatePath(filePath, allowedRoots, { baseDir: resolved });
+          validatePath(filePath, allowedRoots, { baseDir: resolved, access: 'read' });
         }
 
         let args;
@@ -938,6 +940,24 @@ export function registerDevTools(rawServer, config) {
         }
       });
     }
+  );
+
+  server.registerTool(
+    'restart_local_app',
+    {
+      title: 'Restart Whitelisted Local App',
+      description: `Strictly whitelisted restart tool for local companion apps (${ALLOWED_RESTART_APPS.join(', ')}). Rejects any non-whitelisted app, path, or command. For "t3-usage-tray", optionally replaces dist/t3-usage-tray.exe from dist/t3-usage-tray-new.exe before restarting; for "local-dev-mcp", schedules a smooth restart via Windows Scheduled Task "\\SelfWork local-dev-mcp".`,
+      inputSchema: {
+        app: z.enum(ALLOWED_RESTART_APPS).describe('Whitelisted local app target: "t3-usage-tray" or "local-dev-mcp"'),
+        replaceFromNew: z.boolean().optional().describe('Only for "t3-usage-tray": overwrite dist/t3-usage-tray.exe with dist/t3-usage-tray-new.exe before restarting (default false)')
+      },
+      annotations: { destructiveHint: false }
+    },
+    async (args, extra) =>
+      audited('restart_local_app', args?.app || 'unknown', extra, async () => {
+        const result = await restartLocalApp(args, config);
+        return textResult(JSON.stringify(result, null, 2));
+      })
   );
 
   // 云端网页端使用的 T3 编排工具与 Orca 编排工具并行挂载在公网 /mcp 端点。
