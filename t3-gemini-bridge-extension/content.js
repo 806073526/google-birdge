@@ -105,8 +105,12 @@
     currentChatId: '',
     pendingCount: 0,
     runningTasksCount: 0,
-    runningTasksDetail: { t3: 0, orca: 0, orcaWatching: 0, jobs: 0, pending: 0 }
+    geminiWebRunning: 0,
+    geminiWebQueued: 0,
+    runningTasksDetail: { t3: 0, orca: 0, orcaWatching: 0, jobs: 0, geminiWebRunning: 0, geminiWebQueued: 0, pending: 0 }
   };
+  let reverseDispatchWatcherTimer = null;
+  let activeReverseDispatchTask = null;
   let lastReportedDocumentTitle = '';
   let quickContinueInFlight = false;
   let quickContinueFeedbackTimer = null;
@@ -2004,12 +2008,15 @@
       : `会话：未进入具体对话（${bound ? '标签已绑定' : '未绑定'}）`;
     const runningCount = Math.max(0, Number(safeSummary.runningTasksCount) || 0);
     const pendingCount = Math.max(0, Number(safeSummary.pendingCount ?? pendingCallbacks.length) || 0);
+    const geminiWebRunning = Math.max(0, Number(safeSummary.geminiWebRunning ?? safeSummary.runningTasksDetail?.geminiWebRunning) || 0);
+    const geminiWebQueued = Math.max(0, Number(safeSummary.geminiWebQueued ?? safeSummary.runningTasksDetail?.geminiWebQueued) || 0);
     const taskLine = pendingCount > 0
       ? `后台任务：${runningCount} 运行中 · 待回调 ${pendingCount}`
       : `后台任务：${runningCount} 运行中`;
+    const reverseLine = `反向派单：${geminiWebRunning} 运行中 · ${geminiWebQueued} 排队`;
     const sseLine = `SSE：${sseLabel}`;
-    const ariaLabel = `${sseLine} | ${chatLine} | ${taskLine}`;
-    return { dotColor, sseLine, chatLine, taskLine, ariaLabel, state, runningCount, pendingCount, chatId, bound };
+    const ariaLabel = `${sseLine} | ${chatLine} | ${taskLine} | ${reverseLine}`;
+    return { dotColor, sseLine, chatLine, taskLine, reverseLine, ariaLabel, state, runningCount, pendingCount, geminiWebRunning, geminiWebQueued, chatId, bound };
   }
 
   function applyBridgeStatusTheme() {
@@ -2037,7 +2044,7 @@
     }
     bridgeStatusDot.setAttribute('aria-label', view.ariaLabel);
     bridgeStatusDot.title = view.ariaLabel;
-    bridgeStatusTooltip.textContent = `${view.sseLine}\n${view.chatLine}\n${view.taskLine}`;
+    bridgeStatusTooltip.textContent = `${view.sseLine}\n${view.chatLine}\n${view.taskLine}\n${view.reverseLine}`;
   }
 
   function refreshBridgeStatusFromBackground() {
@@ -3250,16 +3257,19 @@
 
   async function processItem(item) {
     const isQuickContinue = item?.quickContinue === true;
+    const isReverseDispatch = item?.reverseDispatch === true;
     const targetChatUrl = String(item?.targetChatUrl || '');
     const expectedConversationId = String(
       item?.expectedConversationId || item?.event?.conversationId || item?.event?.sourceChatId || ''
     ).trim();
     const isTargetAllowed = () => (
-      isQuickContinue
-        ? (!targetChatUrl || isCurrentChatTarget(targetChatUrl))
-        : isExpectedConversationMatched(targetChatUrl, expectedConversationId)
+      isReverseDispatch
+        ? (typeof location === 'undefined' || !location.hostname || location.hostname === 'gemini.google.com')
+        : (isQuickContinue
+            ? (!targetChatUrl || isCurrentChatTarget(targetChatUrl))
+            : isExpectedConversationMatched(targetChatUrl, expectedConversationId))
     );
-    if (!isQuickContinue) {
+    if (!isQuickContinue && !isReverseDispatch) {
       if (!targetChatUrl || !isExpectedConversationMatched(targetChatUrl, expectedConversationId)) {
         return {
           ok: false,
@@ -3304,7 +3314,7 @@
     if (processing) {
       return { ok: false, action: 'queued', reason: '上一条发送仍在处理中', retryable: true };
     }
-    if (!isQuickContinue) {
+    if (!isQuickContinue && !isReverseDispatch) {
       const busy = busyReason();
       if (busy) return { ok: false, action: 'queued', reason: busy, retryable: true };
     } else if (isGenerating()) {
@@ -3328,12 +3338,16 @@
       targetChatUrl
     };
     try {
-      const settings = await getSettingsForMention();
-      const rawMentionName = String(settings.autoMentionToolName || '').trim();
-      const mentionName = isQuickContinue
-        ? (rawMentionName || 'Local Windows Dev Mcp')
-        : (settings.autoMentionEnabled !== false ? rawMentionName : '');
-      outgoingText = withMentionPrefix(mentionName, item.callbackText);
+      if (isReverseDispatch) {
+        outgoingText = String(item.callbackText || '').trim();
+      } else {
+        const settings = await getSettingsForMention();
+        const rawMentionName = String(settings.autoMentionToolName || '').trim();
+        const mentionName = isQuickContinue
+          ? (rawMentionName || 'Local Windows Dev Mcp')
+          : (settings.autoMentionEnabled !== false ? rawMentionName : '');
+        outgoingText = withMentionPrefix(mentionName, item.callbackText);
+      }
       diagMeta.expectedLen = outgoingText.length;
       wantAutoSend = !item.manual && item.mode === 'full' && item.autoSendAllowed === true;
       const sendOnceKey = String(item.event?.eventId || item.callbackId || '');
@@ -3573,11 +3587,13 @@
           cleanedUp: false,
           inputTag: after?.tagName || ''
         });
-        showToast(item.quickContinue
-          ? `已发送「${outgoingText}」（快速续跑）`
-          : (item.autoContinue
-              ? `已自动发送「${item.callbackText}」（${item.autoContinue.scenarioLabel}）`
-              : 'T3 回调已填入并自动发送'));
+        showToast(item.reverseDispatch
+          ? `已自动发送反向派单任务（${item.event?.taskId || item.callbackId}）`
+          : (item.quickContinue
+              ? `已发送「${outgoingText}」（快速续跑）`
+              : (item.autoContinue
+                  ? `已自动发送「${item.callbackText}」（${item.autoContinue.scenarioLabel}）`
+                  : 'T3 回调已填入并自动发送')));
         return { ok: true, action: 'sent', fillDiag: lastFillDiag };
       }
 
@@ -3929,8 +3945,130 @@
     }
   }
 
+  function stopReverseDispatchDomWatcher() {
+    if (reverseDispatchWatcherTimer) {
+      clearInterval(reverseDispatchWatcherTimer);
+      reverseDispatchWatcherTimer = null;
+    }
+    activeReverseDispatchTask = null;
+  }
+
+  function startReverseDispatchDomWatcher(taskId, baseline = {}) {
+    stopReverseDispatchDomWatcher();
+    const cleanTaskId = String(taskId || '').trim();
+    if (!cleanTaskId) return;
+    const STABLE_MS = 5000;
+    const GRACE_MS = 3000;
+    activeReverseDispatchTask = {
+      taskId: cleanTaskId,
+      baselineCount: Number(baseline.count) || 0,
+      baselineText: String(baseline.latestText || '').trim(),
+      sawActivity: false,
+      lastText: '',
+      stableSince: 0,
+      graceUntil: 0,
+      startedAt: now()
+    };
+    reverseDispatchWatcherTimer = setInterval(() => {
+      const state = activeReverseDispatchTask;
+      if (!state) {
+        stopReverseDispatchDomWatcher();
+        return;
+      }
+      const generating = isGenerating();
+      const messages = collectAssistantMessages();
+      const latestText = String(messages[messages.length - 1] || '').trim();
+      const hasNewResponse = Boolean(
+        latestText && (messages.length > state.baselineCount || latestText !== state.baselineText)
+      );
+      if (generating) {
+        state.sawActivity = true;
+        state.stableSince = 0;
+        state.graceUntil = 0;
+        state.lastText = latestText;
+        return;
+      }
+      if (hasNewResponse) {
+        state.sawActivity = true;
+      }
+      if (!state.sawActivity || !latestText) {
+        state.stableSince = 0;
+        state.graceUntil = 0;
+        return;
+      }
+      const ts = now();
+      if (latestText !== state.lastText) {
+        state.lastText = latestText;
+        state.stableSince = ts;
+        state.graceUntil = 0;
+        return;
+      }
+      if (!state.stableSince) {
+        state.stableSince = ts;
+        return;
+      }
+      if (ts - state.stableSince < STABLE_MS) {
+        return;
+      }
+      if (!state.graceUntil) {
+        state.graceUntil = ts + GRACE_MS;
+        return;
+      }
+      if (ts < state.graceUntil) {
+        return;
+      }
+      const finalTaskId = state.taskId;
+      const finalText = state.lastText;
+      stopReverseDispatchDomWatcher();
+      chrome.runtime.sendMessage({
+        target: 'background',
+        type: 'gemini-task-dom-idle',
+        taskId: finalTaskId,
+        text: finalText,
+        chatUrl: location.href
+      }).catch(() => {});
+    }, 1000);
+  }
+
   onMessageListener = (message, sender, sendResponse) => {
     if (!sender || sender.id !== chrome.runtime.id || !message || typeof message !== 'object') return false;
+
+    if (message.type === 't3-gemini-reverse-dispatch') {
+      const taskId = String(message.taskId || '').trim();
+      const wrappedPrompt = String(message.wrappedPrompt || '').trim();
+      if (!taskId || !wrappedPrompt) {
+        sendResponse({ ok: false, action: 'invalid', reason: '缺少 taskId 或 wrappedPrompt' });
+        return false;
+      }
+      const existingMessages = collectAssistantMessages();
+      const baseline = {
+        count: existingMessages.length,
+        latestText: existingMessages[existingMessages.length - 1] || ''
+      };
+      const item = {
+        callbackId: `reverse-${taskId}`,
+        callbackText: wrappedPrompt,
+        mode: 'full',
+        autoSendAllowed: true,
+        manual: false,
+        reverseDispatch: true,
+        targetChatUrl: '',
+        event: { eventId: `reverse-${taskId}`, taskId }
+      };
+      processItem(item)
+        .then((result) => {
+          if (result?.ok && result.action === 'sent') {
+            startReverseDispatchDomWatcher(taskId, baseline);
+          }
+          sendResponse({
+            ...result,
+            taskId,
+            url: location.href
+          });
+        })
+        .catch((err) => sendResponse({ ok: false, taskId, reason: err?.message || String(err) }));
+      return true;
+    }
 
     if (message.type === 't3-gemini-event') {
       handleAutomatic(message)
@@ -4252,6 +4390,7 @@
       clearInterval(queuePollTimer);
       queuePollTimer = null;
     }
+    stopReverseDispatchDomWatcher();
     if (onMessageListener) {
       try { chrome.runtime.onMessage.removeListener(onMessageListener); } catch {}
       onMessageListener = null;

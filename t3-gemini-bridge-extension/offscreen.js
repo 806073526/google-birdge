@@ -137,6 +137,8 @@ async function parseSseStream(response, configKey) {
           chrome.runtime.sendMessage({ target: 'background', type: 'sse-event', event: payload }).catch(() => {});
         } else if (eventName === 't3-dispatched') {
           chrome.runtime.sendMessage({ target: 'background', type: 'sse-dispatched', payload }).catch(() => {});
+        } else if (eventName === 'gemini-task-dispatch') {
+          chrome.runtime.sendMessage({ target: 'background', type: 'sse-gemini-task-dispatch', payload }).catch(() => {});
         } else if (eventName === 'debug-state-request') {
           chrome.runtime.sendMessage({ target: 'background', type: 'debug-state-request', payload }).catch(() => {});
         } else if (eventName === 'extension-reload') {

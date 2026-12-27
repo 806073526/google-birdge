@@ -56,5 +56,9 @@
   },
   "localEventToken": "",
   "t3EmailNotifyEnabled": false,
-  "t3ServerOrigin": "http://127.0.0.1:3773"
+  "t3ServerOrigin": "http://127.0.0.1:3773",
+  "geminiTaskMaxConcurrent": 1,
+  "geminiTaskTimeoutMs": 1200000,
+  "geminiTaskWatchdogIntervalMs": 15000,
+  "geminiTaskMentionName": "Local Windows Dev Mcp"
 }

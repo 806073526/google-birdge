@@ -82,7 +82,13 @@ assert.equal(fromConvId.targetChatUrl, CHAT_C);
 
 // 7) 静态+行为验证：SW tabs.onUpdated 直接上报、启动/重连扫描与全量重注入、同 tabId 地址栏切走时拦截错投、缺失 sourceUrl 禁止回退 boundUrl
 assert.match(backgroundSource, /waitForTabEditorReady/, '切页后必须等待目标会话编辑器就绪');
-assert.doesNotMatch(backgroundSource, /chrome\.tabs\.create/, '按 Tab 绑定模式不得擅自另开新标签页脱离 boundTabId');
+// 按 Tab 绑定回调投递函数不得擅自另开新标签页脱离 boundTabId（反向派单 handleGeminiTaskDispatch 专用新建 Worker 标签页除外）
+for (const fnName of ['dispatchEventToBoundTabUnlocked', 'deliverPendingItemInner', 'switchBoundTabToTarget']) {
+  const fnIdx = backgroundSource.indexOf(`async function ${fnName}(`);
+  assert.ok(fnIdx >= 0, `缺少函数 ${fnName}`);
+  const fnSlice = backgroundSource.slice(fnIdx, fnIdx + 4000);
+  assert.doesNotMatch(fnSlice, /chrome\.tabs\.create/, `${fnName} 不得擅自另开新标签页脱离 boundTabId`);
+}
 assert.match(backgroundSource, /if \(!isLocalTest && hasTargetChat[\s\S]{0,600}queuePendingCallback/);
 assert.match(backgroundSource, /withDeliveringLock/, 'background.js 必须具备全局投递串行锁 deliveringLock');
 assert.match(backgroundSource, /findIdleMatchingGeminiTab/, 'background.js 必须支持多 Tab 优先就地直投');

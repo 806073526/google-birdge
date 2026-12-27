@@ -38,6 +38,7 @@ import { ALLOWED_RESTART_APPS, restartLocalApp } from './local-app-restart.js';
 let sharedMagpieClient = null;
 let t3Monitor = null;
 let orcaMonitor = null;
+let geminiTaskManager = null;
 
 export function attachT3NotificationMonitor(monitor) {
   t3Monitor = monitor;
@@ -45,6 +46,10 @@ export function attachT3NotificationMonitor(monitor) {
 
 export function attachOrcaNotificationMonitor(monitor) {
   orcaMonitor = monitor;
+}
+
+export function attachGeminiTaskManager(manager) {
+  geminiTaskManager = manager;
 }
 function getMagpieClient(config) {
   if (!sharedMagpieClient) {
@@ -957,6 +962,50 @@ export function registerDevTools(rawServer, config) {
       audited('restart_local_app', args?.app || 'unknown', extra, async () => {
         const result = await restartLocalApp(args, config);
         return textResult(JSON.stringify(result, null, 2));
+      })
+  );
+
+  server.registerTool(
+    'gemini_task_report',
+    {
+      title: 'Report Reverse-Dispatched Gemini Web Task Result',
+      description: 'Report the structured completion or failure result for a locally reverse-dispatched Gemini Web task (origin: local_caller). Calling this marks the task terminal, prevents duplicate completion, wakes the originating local Orca/T3 session if configured, and advances the local dispatch queue.',
+      inputSchema: {
+        taskId: z.string().min(1).describe('Reverse-dispatched taskId injected in the prompt (e.g. gw_a1b2c3d4)'),
+        status: z.enum(['completed', 'failed']).describe('Final task outcome: "completed" or "failed"'),
+        summary: z.string().min(1).describe('Concise structured summary of what was accomplished, verified, or why it failed'),
+        changedFiles: z.array(z.string()).optional().describe('Optional list of modified/created file paths'),
+        error: z.string().optional().describe('Optional error message when status is "failed"')
+      },
+      annotations: { destructiveHint: false, idempotentHint: true }
+    },
+    async ({ taskId, status, summary, changedFiles = [], error = '' }, extra) =>
+      audited('gemini_task_report', `${taskId} :: ${status}`, extra, async () => {
+        const manager = config?.geminiTaskManager || geminiTaskManager;
+        if (!manager) {
+          throw new Error('GeminiTaskManager is not attached.');
+        }
+        const res = await manager.reportTask(taskId, { status, summary, changedFiles, error });
+        if (!res.found) {
+          return textResult(`Error: Reverse-dispatched task "${taskId}" not found.`, true);
+        }
+        if (res.duplicate) {
+          return textResult(
+            `Task ${taskId} was already finalized with status "${res.task.status}" (duplicate report ignored).`
+          );
+        }
+        const lines = [
+          `Recorded Gemini web task report.`,
+          `taskId: ${res.task.taskId}`,
+          `status: ${res.task.status}`,
+          `changedFiles: ${res.task.changedFiles.length}`,
+          res.callback?.notified ? `callerCallback: sent (${res.callback.channel})` : null,
+          res.callback?.error ? `callerCallbackWarning: ${res.callback.error}` : null,
+          Array.isArray(res.promoted) && res.promoted.length > 0
+            ? `queuePromoted: ${res.promoted.map((t) => t.taskId).join(', ')}`
+            : null
+        ].filter(Boolean);
+        return textResult(lines.join('\n'));
       })
   );
 

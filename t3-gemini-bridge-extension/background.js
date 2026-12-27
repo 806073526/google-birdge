@@ -10,8 +10,10 @@ import {
   getAutoContinueState,
   getBridgeState,
   getConsumedPendingKeys,
+  getGeminiWorkerTabId,
   getPendingCallbacks,
   getSeenEventIds,
+  getSeenGeminiTaskIds,
   getSettings,
   getSseHeartbeatTimeoutMs,
   getThreadCounts,
@@ -20,12 +22,14 @@ import {
   isSseHeartbeatTimedOut,
   markSeenEvent,
   markSeenEventsBatch,
+  markSeenGeminiTaskId,
   mergeRecentEvents,
   recordAutoContinueResult,
   recordThreadRoute,
   releasePendingCallbackClaim,
   resetAutoContinueStreak,
   setBridgeState,
+  setGeminiWorkerTabId,
   setPendingCallbackCooldown,
   setThreadCount,
   markPendingCallbackConsumed,
@@ -55,6 +59,13 @@ import {
   normalizeToolName,
   samePendingIdentity
 } from './pending-consumption.js';
+import {
+  GEMINI_APP_URL,
+  extractAckChatInfo,
+  filterUnseenDispatchedTasks,
+  isGeminiLoginRedirectUrl,
+  selectGeminiWorkerTabAction
+} from './reverse-dispatch.js';
 
 const OFFSCREEN_URL = 'offscreen.html';
 const DELIVERY_KEY = 'lastDelivery';
@@ -84,8 +95,18 @@ let lastServerHeartbeatAt = 0;
 let lastSessionHintAt = 0;
 let lastActiveChatSyncedKey = '';
 let lastActiveChatSyncedAt = 0;
-let serverRunningTasks = { total: 0, t3: 0, orca: 0, orcaWatching: 0, jobs: 0 };
+let serverRunningTasks = {
+  total: 0,
+  t3: 0,
+  orca: 0,
+  orcaWatching: 0,
+  jobs: 0,
+  geminiWebRunning: 0,
+  geminiWebQueued: 0
+};
 const localDispatchedTasks = new Map();
+const inFlightGeminiTaskIds = new Set();
+const activeGeminiWorkerTasks = new Map();
 let recentDebugLogs = [];
 let debugPushTimer = null;
 let deliveringLock = Promise.resolve();
@@ -674,7 +695,9 @@ async function fetchRecentEvents({ sinceMs = 0, afterEventId = '' } = {}) {
       t3: Number(data.runningTasks.t3) || 0,
       orca: Number(data.runningTasks.orca) || 0,
       orcaWatching: Number(data.runningTasks.orcaWatching) || 0,
-      jobs: Number(data.runningTasks.jobs) || 0
+      jobs: Number(data.runningTasks.jobs) || 0,
+      geminiWebRunning: Number(data.runningTasks.geminiWebRunning) || 0,
+      geminiWebQueued: Number(data.runningTasks.geminiWebQueued) || 0
     };
   }
   const events = Array.isArray(data.events) ? data.events : [];
@@ -700,7 +723,9 @@ async function fetchServerBridgeStatus() {
         t3: Number(data.runningTasks.t3) || 0,
         orca: Number(data.runningTasks.orca) || 0,
         orcaWatching: Number(data.runningTasks.orcaWatching) || 0,
-        jobs: Number(data.runningTasks.jobs) || 0
+        jobs: Number(data.runningTasks.jobs) || 0,
+        geminiWebRunning: Number(data.runningTasks.geminiWebRunning ?? data.geminiTasks?.active) || 0,
+        geminiWebQueued: Number(data.runningTasks.geminiWebQueued ?? data.geminiTasks?.queued) || 0
       };
     }
     return data;
@@ -749,7 +774,12 @@ async function buildBridgeStatusSummaryForTab(tabId, tabUrl = '') {
   const pendingCount = Array.isArray(pendingList) ? pendingList.length : 0;
   const serverTotal = Number(serverRunningTasks.total) || 0;
   const localTotal = localDispatchedTasks.size;
-  const runningTasksCount = Math.max(serverTotal, localTotal);
+  const geminiWebRunning = Math.max(
+    Number(serverRunningTasks.geminiWebRunning) || 0,
+    activeGeminiWorkerTasks.size
+  );
+  const geminiWebQueued = Number(serverRunningTasks.geminiWebQueued) || 0;
+  const runningTasksCount = Math.max(serverTotal, localTotal + activeGeminiWorkerTasks.size);
   return {
     sseStatus: {
       state: sseStatus?.state || 'disconnected',
@@ -762,11 +792,15 @@ async function buildBridgeStatusSummaryForTab(tabId, tabUrl = '') {
     currentChatId,
     pendingCount,
     runningTasksCount,
+    geminiWebRunning,
+    geminiWebQueued,
     runningTasksDetail: {
       t3: Number(serverRunningTasks.t3) || 0,
       orca: Number(serverRunningTasks.orca) || 0,
       orcaWatching: Number(serverRunningTasks.orcaWatching) || 0,
       jobs: Number(serverRunningTasks.jobs) || 0,
+      geminiWebRunning,
+      geminiWebQueued,
       pending: pendingCount
     }
   };
@@ -1548,6 +1582,340 @@ async function handleDispatched(payload) {
   }
 }
 
+async function postGeminiTaskAck(taskId, payload = {}) {
+  try {
+    const settings = await getSettings();
+    if (!settings.localEventToken || !taskId) return null;
+    const base = String(settings.serverUrl || 'http://127.0.0.1:18080').replace(/\/+$/, '');
+    const res = await fetch(`${base}/local/gemini-tasks/${encodeURIComponent(taskId)}/ack`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/plain;charset=UTF-8',
+        'X-Local-Token': settings.localEventToken
+      },
+      body: JSON.stringify(payload),
+      cache: 'no-store'
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+async function fetchGeminiTaskById(taskId) {
+  try {
+    const settings = await getSettings();
+    if (!settings.localEventToken || !taskId) return null;
+    const base = String(settings.serverUrl || 'http://127.0.0.1:18080').replace(/\/+$/, '');
+    const res = await fetch(`${base}/local/gemini-tasks/${encodeURIComponent(taskId)}`, {
+      method: 'GET',
+      headers: { 'X-Local-Token': settings.localEventToken },
+      cache: 'no-store'
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.task || null;
+  } catch {
+    return null;
+  }
+}
+
+async function postGeminiTaskFallbackComplete(taskId, payload = {}) {
+  try {
+    const settings = await getSettings();
+    if (!settings.localEventToken || !taskId) return null;
+    const base = String(settings.serverUrl || 'http://127.0.0.1:18080').replace(/\/+$/, '');
+    const res = await fetch(`${base}/local/gemini-tasks/${encodeURIComponent(taskId)}/fallback-complete`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/plain;charset=UTF-8',
+        'X-Local-Token': settings.localEventToken
+      },
+      body: JSON.stringify(payload),
+      cache: 'no-store'
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+async function waitForGeminiWorkerTabReady(tabId, timeoutMs = 25000) {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < timeoutMs) {
+    let tab = null;
+    try {
+      tab = await chrome.tabs.get(tabId);
+    } catch {
+      return { ok: false, reason: 'Worker 标签页在就绪前已关闭' };
+    }
+    const url = String(tab?.url || tab?.pendingUrl || '');
+    if (isGeminiLoginRedirectUrl(url)) {
+      return {
+        ok: false,
+        loginExpired: true,
+        reason: `Gemini 登录态失效，页面重定向至登录页：${url}`
+      };
+    }
+    if (url && isGeminiUrl(url)) {
+      let status = null;
+      try {
+        status = await sendTabMessageWithTimeout(tabId, { type: 't3-gemini-status' }, 1800);
+      } catch {
+        status = null;
+      }
+      if (status?.ok && status.hasInput) {
+        return { ok: true, tab, status };
+      }
+      if (!status && tab.status === 'complete') {
+        await injectContentScript(tabId).catch(() => false);
+      }
+    }
+    await sleep(300);
+  }
+  return {
+    ok: false,
+    reason: '等待 Gemini 输入框就绪超时（可能登录态失效或页面未完成加载）'
+  };
+}
+
+async function waitForGeminiWorkerChatUrl(tabId, timeoutMs = 20000) {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < timeoutMs) {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      const info = extractAckChatInfo(tab?.url || '');
+      if (info.chatId && info.chatUrl) {
+        return info;
+      }
+    } catch {
+      return { chatId: '', chatUrl: '' };
+    }
+    await sleep(300);
+  }
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    return extractAckChatInfo(tab?.url || '');
+  } catch {
+    return { chatId: '', chatUrl: '' };
+  }
+}
+
+async function handleGeminiTaskDispatch(payload) {
+  const taskId = String(payload?.taskId || '').trim();
+  const wrappedPrompt = String(payload?.wrappedPrompt || '').trim();
+  const mode = String(payload?.mode || 'new_chat').trim().toLowerCase();
+  if (!taskId || !wrappedPrompt) return { ok: false, skipped: true, reason: 'invalid-payload' };
+
+  if (inFlightGeminiTaskIds.has(taskId)) {
+    return { ok: true, duplicate: true };
+  }
+  const seenIds = await getSeenGeminiTaskIds();
+  if (seenIds.includes(taskId)) {
+    return { ok: true, duplicate: true };
+  }
+
+  inFlightGeminiTaskIds.add(taskId);
+  await markSeenGeminiTaskId(taskId);
+
+  let workerTabId = null;
+  try {
+    const [tabs, storedWorkerTabId] = await Promise.all([
+      chrome.tabs.query({}).catch(() => []),
+      getGeminiWorkerTabId()
+    ]);
+    const decision = selectGeminiWorkerTabAction({
+      mode,
+      tabs,
+      storedWorkerTabId,
+      activeWorkerTabIds: new Set(activeGeminiWorkerTasks.keys())
+    });
+
+    if (decision.action === 'reuse' && decision.tabId) {
+      workerTabId = decision.tabId;
+      await chrome.tabs.update(workerTabId, {
+        autoDiscardable: false,
+        ...(decision.needsNavigate ? { url: GEMINI_APP_URL } : {})
+      }).catch(() => {});
+    } else {
+      const created = await chrome.tabs.create({
+        url: GEMINI_APP_URL,
+        active: false
+      });
+      workerTabId = created?.id ?? null;
+      if (!workerTabId) {
+        await postGeminiTaskAck(taskId, {
+          status: 'failed',
+          error: '无法创建 Gemini Worker 后台标签页'
+        });
+        return { ok: false, reason: 'create-tab-failed' };
+      }
+      await chrome.tabs.update(workerTabId, { autoDiscardable: false }).catch(() => {});
+      if (mode === 'reuse_worker') {
+        await setGeminiWorkerTabId(workerTabId);
+      }
+    }
+
+    const ready = await waitForGeminiWorkerTabReady(workerTabId, 25000);
+    if (!ready.ok) {
+      await postGeminiTaskAck(taskId, {
+        status: 'failed',
+        error: ready.reason || 'Gemini 页面未就绪'
+      });
+      await appendDebugLog('gemini-task-dispatch-failed', { taskId, reason: ready.reason });
+      await fetchServerBridgeStatus();
+      await broadcastBridgeStatusToGeminiTabs();
+      return { ok: false, reason: ready.reason };
+    }
+
+    let sendRes;
+    try {
+      sendRes = await sendTabMessageWithTimeout(
+        workerTabId,
+        {
+          type: 't3-gemini-reverse-dispatch',
+          taskId,
+          wrappedPrompt,
+          mode
+        },
+        25000
+      );
+    } catch (err) {
+      const injected = await injectContentScript(workerTabId).catch(() => false);
+      if (injected) {
+        sendRes = await sendTabMessageWithTimeout(
+          workerTabId,
+          {
+            type: 't3-gemini-reverse-dispatch',
+            taskId,
+            wrappedPrompt,
+            mode
+          },
+          25000
+        ).catch((retryErr) => ({ ok: false, reason: retryErr?.message || String(retryErr) }));
+      } else {
+        sendRes = { ok: false, reason: err?.message || String(err) };
+      }
+    }
+
+    if (!sendRes?.ok || sendRes.action !== 'sent') {
+      const errReason = sendRes?.reason || `自动填词发送失败（action=${sendRes?.action || 'none'}）`;
+      await postGeminiTaskAck(taskId, {
+        status: 'failed',
+        error: errReason
+      });
+      await appendDebugLog('gemini-task-send-failed', { taskId, reason: errReason });
+      await fetchServerBridgeStatus();
+      await broadcastBridgeStatusToGeminiTabs();
+      return { ok: false, reason: errReason };
+    }
+
+    const initialChat = extractAckChatInfo(sendRes.url || '');
+    const workerEntry = {
+      taskId,
+      mode,
+      startedAt: Date.now(),
+      ackedChatId: initialChat.chatId || '',
+      ackedChatUrl: initialChat.chatUrl || ''
+    };
+    activeGeminiWorkerTasks.set(workerTabId, workerEntry);
+
+    const chatInfo = initialChat.chatId
+      ? initialChat
+      : await waitForGeminiWorkerChatUrl(workerTabId, 20000);
+    if (chatInfo.chatId) {
+      workerEntry.ackedChatId = chatInfo.chatId;
+      workerEntry.ackedChatUrl = chatInfo.chatUrl;
+    }
+
+    await postGeminiTaskAck(taskId, {
+      status: 'running',
+      chatId: chatInfo.chatId || '',
+      chatUrl: chatInfo.chatUrl || ''
+    });
+    await appendDebugLog('gemini-task-dispatched', {
+      taskId,
+      tabId: workerTabId,
+      mode,
+      chatId: chatInfo.chatId || ''
+    });
+    await fetchServerBridgeStatus();
+    await broadcastBridgeStatusToGeminiTabs();
+    return { ok: true, taskId, tabId: workerTabId, chatId: chatInfo.chatId || '' };
+  } catch (err) {
+    const errMsg = err?.message || String(err);
+    await postGeminiTaskAck(taskId, { status: 'failed', error: errMsg });
+    return { ok: false, reason: errMsg };
+  } finally {
+    inFlightGeminiTaskIds.delete(taskId);
+  }
+}
+
+async function handleGeminiTaskDomIdle({ taskId, text = '', chatUrl = '' } = {}, tabId = null) {
+  const cleanTaskId = String(taskId || '').trim();
+  if (!cleanTaskId) return { ok: false, reason: 'missing-taskId' };
+  const terminalStatuses = new Set(['completed', 'failed', 'timed_out', 'cancelled']);
+  try {
+    const task = await fetchGeminiTaskById(cleanTaskId);
+    if (!task || terminalStatuses.has(String(task.status || '').toLowerCase())) {
+      if (tabId !== null && activeGeminiWorkerTasks.get(tabId)?.taskId === cleanTaskId) {
+        activeGeminiWorkerTasks.delete(tabId);
+      }
+      await fetchServerBridgeStatus();
+      await broadcastBridgeStatusToGeminiTabs();
+      return { ok: true, skipped: true, status: task?.status || 'missing' };
+    }
+    const info = extractAckChatInfo(chatUrl || '');
+    const res = await postGeminiTaskFallbackComplete(cleanTaskId, {
+      text: String(text || '').trim(),
+      chatId: info.chatId || '',
+      chatUrl: info.chatUrl || ''
+    });
+    if (tabId !== null && activeGeminiWorkerTasks.get(tabId)?.taskId === cleanTaskId) {
+      activeGeminiWorkerTasks.delete(tabId);
+    }
+    await appendDebugLog('gemini-task-dom-fallback', {
+      taskId: cleanTaskId,
+      duplicate: Boolean(res?.duplicate),
+      textLen: String(text || '').length
+    });
+    await fetchServerBridgeStatus();
+    await broadcastBridgeStatusToGeminiTabs();
+    return { ok: true, fallback: true, res };
+  } catch (err) {
+    return { ok: false, reason: err?.message || String(err) };
+  }
+}
+
+async function pullDispatchedGeminiTasks() {
+  try {
+    const settings = await getSettings();
+    if (!settings.localEventToken) return 0;
+    const base = String(settings.serverUrl || 'http://127.0.0.1:18080').replace(/\/+$/, '');
+    const res = await fetch(`${base}/local/gemini-tasks?status=dispatched&limit=20`, {
+      method: 'GET',
+      headers: { 'X-Local-Token': settings.localEventToken },
+      cache: 'no-store'
+    });
+    if (!res.ok) return 0;
+    const data = await res.json();
+    const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
+    const seenTaskIds = await getSeenGeminiTaskIds();
+    const pendingTasks = filterUnseenDispatchedTasks(tasks, {
+      seenTaskIds,
+      inFlightTaskIds: inFlightGeminiTaskIds
+    });
+    for (const task of pendingTasks) {
+      await handleGeminiTaskDispatch(task);
+    }
+    return pendingTasks.length;
+  } catch {
+    return 0;
+  }
+}
+
 async function pullMissedEvents(disconnectedAt = 0) {
   try {
     const sinceMs = disconnectedAt > 0 ? Math.max(0, disconnectedAt - 60000) : 0;
@@ -1594,11 +1962,13 @@ async function syncAfterConnected() {
       lastConnectedAt: nowMs,
       lastServerHeartbeatAt: nowMs
     });
+    await pullDispatchedGeminiTasks();
     await broadcastBridgeStatusToGeminiTabs();
     pushDebugStateToServer({ force: true, includeLiveTab: true }).catch(() => {});
     return;
   }
   const caughtUp = await pullMissedEvents(bridge.disconnectedAt || 0);
+  const caughtUpGeminiTasks = await pullDispatchedGeminiTasks();
   await setBridgeState({
     everConnected: true,
     disconnectedAt: 0,
@@ -1606,8 +1976,12 @@ async function syncAfterConnected() {
     lastServerHeartbeatAt: nowMs,
     lastCatchUpAt: nowMs
   });
-  if (caughtUp > 0) {
-    await appendDebugLog('sse-catchup', { caughtUp, disconnectedAt: bridge.disconnectedAt || 0 });
+  if (caughtUp > 0 || caughtUpGeminiTasks > 0) {
+    await appendDebugLog('sse-catchup', {
+      caughtUp,
+      caughtUpGeminiTasks,
+      disconnectedAt: bridge.disconnectedAt || 0
+    });
   }
   await refreshPendingIndicators();
   await broadcastBridgeStatusToGeminiTabs();
@@ -2354,6 +2728,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     sendResponse({ ok: true });
     return false;
   }
+  if (message.target === 'background' && message.type === 'sse-gemini-task-dispatch') {
+    enqueueTask(() => handleGeminiTaskDispatch(message.payload));
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (message.target === 'background' && message.type === 'gemini-task-dom-idle') {
+    const tabId = sender.tab?.id ?? null;
+    enqueueTask(() => handleGeminiTaskDomIdle(message, tabId));
+    sendResponse({ ok: true });
+    return false;
+  }
   if (message.target === 'background' && message.type === 'sse-heartbeat') {
     const nowMs = Date.now();
     lastHeartbeatAt = nowMs;
@@ -2879,6 +3264,19 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     }
     const resolvedUrl = changeInfo.url || liveTab?.url || '';
     if (resolvedUrl) lastKnownUrlByTab.set(tabId, resolvedUrl);
+    if (resolvedUrl && typeof activeGeminiWorkerTasks !== 'undefined' && activeGeminiWorkerTasks.has(tabId)) {
+      const worker = activeGeminiWorkerTasks.get(tabId);
+      const info = extractAckChatInfo(resolvedUrl);
+      if (worker && info.chatId && info.chatId !== worker.ackedChatId) {
+        worker.ackedChatId = info.chatId;
+        worker.ackedChatUrl = info.chatUrl;
+        postGeminiTaskAck(worker.taskId, {
+          status: 'running',
+          chatId: info.chatId,
+          chatUrl: info.chatUrl
+        }).catch(() => {});
+      }
+    }
     if (resolvedUrl && isGeminiUrl(resolvedUrl) && extractChatId(resolvedUrl)) {
       await handleTabUrlSubmitCompletion(tabId, prevUrl, resolvedUrl, changeInfo.title || liveTab?.title || '');
       const isActiveFocused = await isTabFocusedActive(liveTab);
@@ -2946,6 +3344,14 @@ chrome.windows?.onFocusChanged?.addListener?.((windowId) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   enqueueTask(async () => {
+    if (activeGeminiWorkerTasks.has(tabId)) {
+      activeGeminiWorkerTasks.delete(tabId);
+      broadcastBridgeStatusToGeminiTabs().catch(() => {});
+    }
+    const storedWorkerId = await getGeminiWorkerTabId().catch(() => null);
+    if (storedWorkerId && Number(storedWorkerId) === Number(tabId)) {
+      await setGeminiWorkerTabId(null).catch(() => {});
+    }
     const settings = await getSettings();
     if (Number(settings.boundTabId) === Number(tabId)) {
       await refreshPendingIndicators();

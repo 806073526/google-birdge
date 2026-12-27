@@ -37,7 +37,8 @@ Copy-Item .\config.example.json .\config.json
 | `t3ServerOrigin` | 本地 T3 Code 服务 HTTP 地址（默认 `http://127.0.0.1:3773`） | 未修改 T3 端口时保持默认 |
 | `t3EmailNotifyEnabled` / `t3NotifyTo` / `t3PollIntervalMs` | T3 任务状态变更邮件通知开关、收件邮箱与 SQLite 兜底轮询间隔（ms） | 不用邮件通知时保持 `false` |
 | `smtp` | 发送邮件通知的 SMTP 配置（`host`/`port`/`secure`/`user`/`password`/`from`/`fromName`） | 需要邮件通知时填写账号与邮箱授权码 |
-| `localEventToken` | 本机 SSE 回调接口鉴权 Token（供浏览器扩展 `t3-gemini-bridge-extension` 使用） | 留空 `""` 时首次启动自动生成；填进扩展弹窗即可 |
+| `localEventToken` | 本机 SSE 回调与反向派单接口鉴权 Token（供浏览器扩展 `t3-gemini-bridge-extension` 与 `gemini-web-client-mcp.js` 使用） | 留空 `""` 时首次启动自动生成；填进扩展弹窗即可 |
+| `geminiTaskMaxConcurrent` / `geminiTaskTimeoutMs` / `geminiTaskWatchdogIntervalMs` / `geminiTaskMentionName` | 反向派单并发上限（默认 `1`，最高 `2`）、超时看门狗时长（默认 20 分钟 `1200000` ms）、巡检间隔与 `@` 提及工具名 | 按需调整，建议保持并发 `1` |
 
 ---
 
@@ -50,4 +51,5 @@ Copy-Item .\config.example.json .\config.json
 - **`t3-notifications.json`**：T3 状态监控器的追踪与通知去重状态（记录已发送回调/邮件的 `(threadId, runId/ordinal)`）。
 - **`t3-events.json`**：本地 SSE 推送事件缓存，供浏览器扩展断线重连后补发最近状态事件。
 - **`orca-notifications.json` / `orca-events.json`**：Orca 任务监控器的追踪去重状态与本地 SSE 推送事件缓存。
+- **`gemini-tasks.json`**：反向派单（Reverse Dispatch）任务队列与执行状态持久化文件（由 `src/gemini-task-manager.js` 维护）。**含任务提示词与本地路径上下文，禁止提交。**
 - **`checkpoints/`**：`write_file` / `edit_file` / `fastctx__replace` 修改白名单代码文件前自动保存的 `.bak` 回滚快照及 `index.json` 索引。**含用户工作区代码快照，禁止提交。**

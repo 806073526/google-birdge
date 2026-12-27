@@ -496,3 +496,31 @@ export async function setBridgeState(patch) {
   await chrome.storage.local.set({ bridgeState: next });
   return next;
 }
+
+export async function getSeenGeminiTaskIds() {
+  const stored = await chrome.storage.local.get('seenGeminiTaskIds');
+  return Array.isArray(stored.seenGeminiTaskIds) ? stored.seenGeminiTaskIds : [];
+}
+
+export async function markSeenGeminiTaskId(taskId) {
+  const id = String(taskId || '').trim();
+  if (!id) return false;
+  const existing = await getSeenGeminiTaskIds();
+  if (existing.includes(id)) return false;
+  const next = [id, ...existing].slice(0, 200);
+  await chrome.storage.local.set({ seenGeminiTaskIds: next });
+  return true;
+}
+
+export async function getGeminiWorkerTabId() {
+  const stored = await chrome.storage.local.get('geminiWorkerTabId');
+  const id = Number(stored.geminiWorkerTabId);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+export async function setGeminiWorkerTabId(tabId) {
+  const id = Number(tabId);
+  const value = Number.isInteger(id) && id > 0 ? id : null;
+  await chrome.storage.local.set({ geminiWorkerTabId: value });
+  return value;
+}

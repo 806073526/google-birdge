@@ -14,10 +14,12 @@ import {
   registerDevTools,
   registerT3Tools,
   attachT3NotificationMonitor,
-  attachOrcaNotificationMonitor
+  attachOrcaNotificationMonitor,
+  attachGeminiTaskManager
 } from './tools.js';
 import { T3NotificationMonitor } from './t3-monitor.js';
 import { OrcaNotificationMonitor } from './orca-monitor.js';
+import { GeminiTaskManager } from './gemini-task-manager.js';
 import { auditLog, serverLog } from './audit.js';
 
 const config = loadConfig();
@@ -40,8 +42,10 @@ if (!config.geminiWebUsageFile) {
 const oauthProvider = new PersistentOAuthProvider(config);
 const t3Monitor = new T3NotificationMonitor(config);
 const orcaMonitor = new OrcaNotificationMonitor(config);
+const geminiTaskManager = new GeminiTaskManager(config);
 attachT3NotificationMonitor(t3Monitor);
 attachOrcaNotificationMonitor(orcaMonitor);
+attachGeminiTaskManager(geminiTaskManager);
 
 const app = express();
 app.disable('x-powered-by');
@@ -561,12 +565,17 @@ function getRunningTasksSummary() {
     ? orcaMonitor.getActiveCounts()
     : { pending: 0, watching: 0 };
   const runningJobs = listJobs({ status: 'running', limit: 100 }).length;
+  const geminiCounts = typeof geminiTaskManager.getCounts === 'function'
+    ? geminiTaskManager.getCounts()
+    : { queued: 0, dispatched: 0, running: 0, active: 0 };
   return {
-    total: t3Running + orcaCounts.pending + runningJobs,
+    total: t3Running + orcaCounts.pending + runningJobs + geminiCounts.active,
     t3: t3Running,
     orca: orcaCounts.pending,
     orcaWatching: orcaCounts.watching,
-    jobs: runningJobs
+    jobs: runningJobs,
+    geminiWebRunning: geminiCounts.active,
+    geminiWebQueued: geminiCounts.queued
   };
 }
 
@@ -578,6 +587,9 @@ orcaMonitor.setEventSink((event) => {
   broadcastLocalSseEvent('t3-event', event);
 });
 orcaMonitor.setDispatchSink(handleMonitorDispatched);
+geminiTaskManager.setDispatchSink((payload) => {
+  broadcastLocalSseEvent('gemini-task-dispatch', payload);
+});
 
 const localEventHeartbeat = setInterval(() => {
   for (const res of localEventClients) {
@@ -700,8 +712,117 @@ app.get('/local/bridge-status', (_req, res) => {
     serverTimeMs: Date.now(),
     sseClients: localEventClients.size,
     runningTasks: getRunningTasksSummary(),
+    geminiTasks: geminiTaskManager.getCounts(),
     activeChat: activeGeminiChatStore.get()
   });
+});
+
+function parseLocalJsonBody(rawBody) {
+  if (rawBody === undefined || rawBody === null || rawBody === '') return {};
+  if (typeof rawBody === 'object' && !Array.isArray(rawBody)) return rawBody;
+  try {
+    const parsed = JSON.parse(String(rawBody));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+app.post('/local/gemini-tasks/dispatch', express.text({ type: '*/*', limit: '512kb' }), (req, res) => {
+  const body = parseLocalJsonBody(req.body);
+  if (!body) {
+    res.status(400).json({ ok: false, error: 'invalid-json' });
+    return;
+  }
+  try {
+    const task = geminiTaskManager.dispatchTask({
+      prompt: body.prompt,
+      projectPath: body.projectPath,
+      mode: body.mode || 'new_chat',
+      caller: body.caller || {},
+      title: body.title || '',
+      timeoutMs: body.timeoutMs ?? (body.timeoutSeconds ? Number(body.timeoutSeconds) * 1000 : null)
+    });
+    res.status(201).json({ ok: true, task, counts: geminiTaskManager.getCounts() });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.get('/local/gemini-tasks', (req, res) => {
+  const limit = req.query.limit !== undefined ? Number(req.query.limit) : 20;
+  const status = typeof req.query.status === 'string' ? req.query.status : '';
+  const tasks = geminiTaskManager.listTasks({ limit, status });
+  res.status(200).json({
+    ok: true,
+    tasks,
+    counts: geminiTaskManager.getCounts()
+  });
+});
+
+app.get('/local/gemini-tasks/:taskId', (req, res) => {
+  const task = geminiTaskManager.getTask(req.params.taskId);
+  if (!task) {
+    res.status(404).json({ ok: false, error: 'Task not found' });
+    return;
+  }
+  res.status(200).json({ ok: true, task });
+});
+
+app.post('/local/gemini-tasks/:taskId/ack', express.text({ type: '*/*', limit: '128kb' }), async (req, res) => {
+  const body = parseLocalJsonBody(req.body);
+  if (!body) {
+    res.status(400).json({ ok: false, error: 'invalid-json' });
+    return;
+  }
+  try {
+    const result = await geminiTaskManager.ackTask(req.params.taskId, {
+      status: body.status || 'running',
+      chatId: body.chatId || '',
+      chatUrl: body.chatUrl || '',
+      error: body.error || ''
+    });
+    if (!result.found) {
+      res.status(404).json({ ok: false, error: 'Task not found' });
+      return;
+    }
+    res.status(200).json({ ok: true, ...result });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.post('/local/gemini-tasks/:taskId/fallback-complete', express.text({ type: '*/*', limit: '512kb' }), async (req, res) => {
+  const body = parseLocalJsonBody(req.body);
+  if (!body) {
+    res.status(400).json({ ok: false, error: 'invalid-json' });
+    return;
+  }
+  try {
+    const result = await geminiTaskManager.fallbackCompleteTask(req.params.taskId, {
+      text: body.text || '',
+      summary: body.summary || '',
+      chatId: body.chatId || '',
+      chatUrl: body.chatUrl || ''
+    });
+    if (!result.found) {
+      res.status(404).json({ ok: false, error: 'Task not found' });
+      return;
+    }
+    res.status(200).json({ ok: true, ...result });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.post('/local/gemini-tasks/:taskId/cancel', express.text({ type: '*/*', limit: '64kb' }), (req, res) => {
+  const body = parseLocalJsonBody(req.body) || {};
+  const result = geminiTaskManager.cancelTask(req.params.taskId, body.reason || '');
+  if (!result.found) {
+    res.status(404).json({ ok: false, error: 'Task not found' });
+    return;
+  }
+  res.status(200).json({ ok: true, ...result });
 });
 
 app.post('/local/gemini-active-chat', express.text({ type: '*/*', limit: '64kb' }), (req, res) => {
@@ -969,6 +1090,21 @@ app.get('/local/t3-events/debug-state', async (req, res) => {
     },
     recentTrackedThreads: trackedEntries,
     recentTrackedOrcaSessions: trackedOrcaEntries,
+    geminiTasks: {
+      counts: geminiTaskManager.getCounts(),
+      recent: geminiTaskManager.listTasks({ limit: 10 }).map((t) => ({
+        taskId: t.taskId,
+        title: t.title,
+        status: t.status,
+        mode: t.mode,
+        callerType: t.caller?.type || 'manual',
+        chatId: t.chatId || '',
+        completionSource: t.completionSource || '',
+        createdAt: t.createdAt,
+        startedAt: t.startedAt,
+        finishedAt: t.finishedAt
+      }))
+    },
     state: latestExtensionDebugState
   });
 });
@@ -1208,6 +1344,11 @@ app.listen(config.port, config.host, () => {
       serverLog('error', 'Failed to start Orca notification monitor', { error: err?.message || String(err) });
     }
   }
+  try {
+    geminiTaskManager.start();
+  } catch (err) {
+    serverLog('error', 'Failed to start Gemini task manager watchdog', { error: err?.message || String(err) });
+  }
 });
 
 function shutdown() {
@@ -1218,6 +1359,11 @@ function shutdown() {
   }
   try {
     orcaMonitor.stop();
+  } catch {
+    // ignore
+  }
+  try {
+    geminiTaskManager.stop();
   } catch {
     // ignore
   }

@@ -1,6 +1,8 @@
 # Google Bridge — 网页版 Gemini 远程连接本地开发工具
 
-> 本仓库用于让 **网页版 Gemini（Custom Connectors / 自定义 MCP）** 通过 OAuth 2.1 + Streamable HTTP 安全地远程读取、搜索和协助开发本机代码，并可选配浏览器扩展实现本地 T3 Code 任务自动回调到 Gemini 网页对话。
+> 本仓库用于让 **网页版 Gemini（Custom Connectors / 自定义 MCP）** 通过 OAuth 2.1 + Streamable HTTP 安全地远程读取、搜索和协助开发本机代码，并配合浏览器扩展实现 **双向协同闭环**：
+> - **正向派单**：网页端 Gemini 远程调用本机工具、并将重型任务交接给本地 T3 Code / Orca 执行，完成后自动回调原 Gemini 对话；
+> - **反向派单（Reverse Dispatch）**：本地 Orca / T3 Code / Codex 通过 Magpie MCP Hub（`gemini-web-bridge`）向网页端 Gemini 派发任务，借助云端算力调用本地 MCP 干活，干完后由 `gemini_task_report`（或扩展 DOM 兜底）自动回传结果并唤醒本地原会话。
 >
 > **部署目录建议：**
 > 建议将本仓库克隆到独立目录（例如 `D:\tools\google-bridge` 或 `E:\Program\google`）。`guardrails.js` 会严格保护敏感凭据与运行时目录（`local-dev-mcp/data/`、`local-dev-mcp/logs/`、`local-dev-mcp/src/config.js`、`frpc/frpc.toml`、`.env`、`*.key`/`*.pem` 等），对 `local-dev-mcp/src` 仅开放只读读取并禁止写入，同时放行 `t3-gemini-bridge-extension/` 与 `docs/` 的正常读写。
@@ -25,11 +27,13 @@
 │   ├── start-local-dev-mcp.vbs            # 后台静默启动脚本（自动定位当前目录，无黑框）
 │   ├── src/
 │   │   ├── config.example.js              # 配置加载器与默认值模板（复制为 src/config.js 使用）
+│   │   ├── gemini-task-manager.js         # 反向派单任务状态机、并发排队、防循环包装、超时看门狗与 Orca/T3 回调唤醒
+│   │   ├── gemini-web-client-mcp.js       # 供本地 Orca/T3/Codex 接入 Magpie MCP Hub 的 stdio MCP 入口（4 个工具）
 │   │   └── ...                            # server.js / oauth-provider.js / tools.js / guardrails.js / checkpoints.js 等
 │   └── data/
-│       ├── README.md                      # data 目录与未提交运行时文件（oauth-store/t3-*/checkpoints）说明
+│       ├── README.md                      # data 目录与未提交运行时文件（oauth-store/t3-*/orca-*/gemini-tasks/checkpoints）说明
 │       └── config.example.json            # 运行时配置模板（复制为 config.json 使用）
-└── t3-gemini-bridge-extension/            # Chrome/Edge 扩展：监听本地 T3 SSE 事件并自动回调到绑定的 Gemini 标签页（配置存浏览器 chrome.storage.local，无磁盘配置文件）
+└── t3-gemini-bridge-extension/            # Chrome/Edge 扩展：双向 SSE 桥接（正向 T3/Orca 回调 + 反向派单 Worker 标签页管理与 DOM 兜底）
 ```
 
 ---
@@ -130,7 +134,17 @@ location ^~ /.well-known/oauth- {
 2. 点击「加载已解压的扩展程序」，选择仓库内的 `t3-gemini-bridge-extension` 目录。
 3. 打开扩展弹窗，填写服务地址（默认 `http://127.0.0.1:18080`）与 `local-dev-mcp/data/config.json` 中自动生成的 `localEventToken`，绑定你的 Gemini 标签页即可。
 
-### 6. （可选）配置开机自启（Windows 计划任务）
+### 6. （可选）接入本机 Magpie MCP Hub 启用反向派单（Reverse Dispatch）
+
+如需让本机 **Orca / T3 Code / Codex** 直接派单给网页端 Gemini，可在 Magpie MCP Hub 中注册独立 stdio MCP 入口 `local-dev-mcp/src/gemini-web-client-mcp.js`（服务名如 `gemini-web-bridge`，自动读取本机 `local-dev-mcp/data/config.json` 中的端口与 `localEventToken`，无需硬编码 Token），暴露 4 个本地工具：
+- `gemini_web_dispatch(prompt, projectPath, callerType?, callerSessionId?, mode?, title?)`：创建并派发任务（默认并发上限 `1`，支持 `new_chat` 后台防休眠新标签页或 `reuse_worker` 复用专用 Worker 标签页）；
+- `gemini_web_status(taskId)`：查询单任务状态、绑定 `chatUrl`、结果摘要与改动文件；
+- `gemini_web_wait(taskId, timeoutSeconds?, pollIntervalSeconds?)`：阻塞轮询等待终态（适合 Codex 等同步型客户端）；
+- `gemini_web_list(limit?, status?)`：列出近期反向派单任务及运行/排队计数。
+
+网页端 Gemini 收到自动包装的 `@Local Windows Dev Mcp` 任务提示词后，受防死循环约束禁止再反向调用 `orca_*` / `t3_*` 派回发起方，并在完成后调用公网 MCP 工具 `gemini_task_report` 结单（若超时未调用，扩展在回复稳定 ≥ 5 秒 + 3 秒宽限后触发 DOM 兜底结单），服务端自动唤醒原 Orca 会话 / T3 线程并推进队列下一任务。
+
+### 7. （可选）配置开机自启（Windows 计划任务）
 
 在仓库根目录执行（自动使用当前目录路径）：
 
@@ -190,7 +204,9 @@ Get-Content .\local-dev-mcp\logs\audit-*.jsonl -Tail 30
 
 # 3. 运行单元测试
 node .\local-dev-mcp\tests\local-mcp-endpoints.test.mjs
+node .\local-dev-mcp\tests\reverse-dispatch.test.mjs
 node .\t3-gemini-bridge-extension\tests\route-queue.test.js
+node .\t3-gemini-bridge-extension\tests\reverse-dispatch.test.js
 
 # 4. 手动停止后台进程
 Get-Process frpc -ErrorAction SilentlyContinue | Stop-Process -Force

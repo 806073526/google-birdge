@@ -156,6 +156,12 @@ export function loadConfig(configOverrides = null) {
     orcaFollowUpWindowMs: 900000,
     orcaFollowUpPollMs: 15000,
 
+    // 本地客户端反向派单至 Gemini 网页端（Reverse Dispatch）配置
+    geminiTaskMaxConcurrent: 1,
+    geminiTaskTimeoutMs: 1200000,
+    geminiTaskWatchdogIntervalMs: 15000,
+    geminiTaskMentionName: 'Local Windows Dev Mcp',
+
     // T3 任务完成/等待/失败邮件通知配置（建议在 data/config.json 中填写账号与授权码）
     t3NotifyTo: null,
     t3EmailNotifyEnabled: false,
@@ -212,6 +218,13 @@ export function loadConfig(configOverrides = null) {
     orcaRuntimeFile: process.env.ORCA_RUNTIME_FILE || saved.orcaRuntimeFile,
     orcaNotifyEnabled: saved.orcaNotifyEnabled !== false,
     orcaDataDir: DATA_DIR,
+    geminiTasksFile: path.join(DATA_DIR, 'gemini-tasks.json'),
+    geminiTaskMaxConcurrent: process.env.GEMINI_TASK_MAX_CONCURRENT
+      ? Number(process.env.GEMINI_TASK_MAX_CONCURRENT)
+      : saved.geminiTaskMaxConcurrent,
+    geminiTaskTimeoutMs: process.env.GEMINI_TASK_TIMEOUT_MS
+      ? Number(process.env.GEMINI_TASK_TIMEOUT_MS)
+      : saved.geminiTaskTimeoutMs,
     allowedRoots
   };
 }

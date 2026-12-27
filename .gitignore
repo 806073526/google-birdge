@@ -18,6 +18,7 @@ local-dev-mcp/data/orca-notifications.json
 local-dev-mcp/data/t3-events.json
 local-dev-mcp/data/t3-mcp-runs.json
 local-dev-mcp/data/t3-notifications.json
+local-dev-mcp/data/gemini-tasks.json
 local-dev-mcp/data/checkpoints/
 local-dev-mcp/data/*.tmp
 *.bak
