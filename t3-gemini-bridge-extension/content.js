@@ -195,8 +195,11 @@
   const STOP_SELECTORS = [
     'button.stop-button',
     'button[data-test-id="stop-button"]',
+    'button[data-testid="stop-button"]',
     'button[data-test-id="stop-response"]',
+    'button[data-testid="stop-response"]',
     'button[data-test-id="stop"]',
+    'button[data-testid="stop"]',
     'button[aria-label="Stop response"]',
     'button[aria-label="Stop generating"]',
     'button[aria-label="Stop"]',
@@ -208,15 +211,39 @@
   const SEND_SELECTORS = [
     'button.send-button',
     'button[data-test-id="send-button"]',
+    'button[data-testid="send-button"]',
     'button[aria-label="Send message"]',
     'button[aria-label="Send now"]',
+    'button[aria-label="Send prompt"]',
+    'button[aria-label="发送消息"]',
+    'button[aria-label="发送提示"]',
+    'button[aria-label="发送"]',
+    'button[aria-label="提交"]',
     'button[aria-label*="Send" i]',
+    'button[aria-label*="Submit" i]',
     'button[aria-label*="发送"]',
     'button[aria-label*="提交"]',
     'button[data-test-id*="send" i]',
+    'button[data-testid*="send" i]',
+    '[role="button"][data-test-id*="send" i]',
+    '[role="button"][data-testid*="send" i]',
+    '[role="button"][aria-label*="Send" i]',
+    '[role="button"][aria-label*="Submit" i]',
+    '[role="button"][aria-label*="发送"]',
+    '[role="button"][aria-label*="提交"]',
     'button[title*="发送"]',
     'button[title*="Send" i]'
   ];
+
+  function isExtensionOwnUiElement(el) {
+    if (!el) return false;
+    if (typeof isOwnUiNode === 'function' && isOwnUiNode(el)) return true;
+    if (el.getAttribute?.('data-t3-own-ui') === '1') return true;
+    if (el.closest?.('[data-t3-own-ui="1"]')) return true;
+    const id = String(el.id || '');
+    if (id && (id.startsWith('t3-') || (typeof GEMINI_OWN_UI_IDS !== 'undefined' && GEMINI_OWN_UI_IDS.has(id)))) return true;
+    return false;
+  }
 
   function now() {
     return Date.now();
@@ -261,19 +288,20 @@
 
   function findStopButton() {
     return findFirstVisible(STOP_SELECTORS, (el) => {
+      if (isExtensionOwnUiElement(el)) return false;
       if (el.disabled === true || el.getAttribute('aria-disabled') === 'true') return false;
       // Never match unrelated buttons such as "Open sidebar" or "Upload file".
       if (el.closest?.('rich-textarea, [contenteditable="true"], header, nav, [role="navigation"]')) return false;
       if (observerHelpers?.isStopButtonDescriptor) {
         return observerHelpers.isStopButtonDescriptor({
           ariaLabel: el.getAttribute('aria-label') || '',
-          testId: el.getAttribute('data-test-id') || '',
+          testId: el.getAttribute('data-test-id') || el.getAttribute('data-testid') || '',
           text: el.textContent || '',
           className: typeof el.className === 'string' ? el.className : ''
         });
       }
       const aria = String(el.getAttribute('aria-label') || '').trim();
-      const testId = String(el.getAttribute('data-test-id') || '').trim();
+      const testId = String(el.getAttribute('data-test-id') || el.getAttribute('data-testid') || '').trim();
       const text = String(el.textContent || '').trim();
       const className = typeof el.className === 'string' ? el.className : '';
       if (/stop-button/i.test(className) || /stop-button/i.test(testId)) return true;
@@ -286,9 +314,16 @@
 
   function findSendButton() {
     return findFirstVisible(SEND_SELECTORS, (el) => {
-      const label = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('data-test-id') || ''} ${el.textContent || ''} ${el.getAttribute('title') || ''}`;
-      if (/stop|停止|暂停/i.test(label)) return false;
-      if (!/send|发送|提交|send-button/i.test(`${label} ${el.getAttribute('data-test-id') || ''}`)) return false;
+      if (isExtensionOwnUiElement(el)) return false;
+      if (el.closest?.('header, nav, [role="navigation"]')) return false;
+      const aria = el.getAttribute('aria-label') || '';
+      const testId = el.getAttribute('data-test-id') || el.getAttribute('data-testid') || '';
+      const title = el.getAttribute('title') || '';
+      const text = el.textContent || '';
+      const className = typeof el.className === 'string' ? el.className : '';
+      const label = `${aria} ${testId} ${text} ${title}`;
+      if (/stop|停止|暂停|cancel|取消|delete|删除|edit|修改/i.test(label)) return false;
+      if (!/send|submit|发送|提交|send-button/i.test(`${label} ${className}`)) return false;
       return true;
     });
   }
@@ -443,7 +478,13 @@
       afterExecLen: Number(entry?.afterExecLen) || 0,
       usedFallback: Boolean(entry?.usedFallback),
       afterFallbackLen: Number(entry?.afterFallbackLen) || 0,
-      targetChatUrl: String(entry?.targetChatUrl || '')
+      targetChatUrl: String(entry?.targetChatUrl || ''),
+      sendBtnFound: Boolean(entry?.sendBtnFound),
+      sendBtnEnabled: Boolean(entry?.sendBtnEnabled),
+      sendBtnId: String(entry?.sendBtnId || ''),
+      sendBtnLabel: String(entry?.sendBtnLabel || ''),
+      sendMethod: String(entry?.sendMethod || ''),
+      visibilityState: String(entry?.visibilityState || (typeof document !== 'undefined' ? document.visibilityState || '' : ''))
     };
     lastFillDiag = diag;
     try {
@@ -1108,6 +1149,37 @@
       lastUserNode = findLastUserMessageNode();
     } catch {}
     const latestAssistantNode = nodes[nodes.length - 1] || null;
+    let composerDom = null;
+    try {
+      const inputEl = findInput();
+      const matchedSend = findSendButton();
+      const describeBtn = (b) => ({
+        tag: String(b.tagName || '').toLowerCase(),
+        id: String(b.id || ''),
+        aria: String(b.getAttribute('aria-label') || ''),
+        testId: String(b.getAttribute('data-test-id') || b.getAttribute('data-testid') || ''),
+        title: String(b.getAttribute('title') || '').slice(0, 60),
+        disabled: Boolean(b.disabled || b.getAttribute('aria-disabled') === 'true'),
+        text: String(b.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40)
+      });
+      let composerButtons = [];
+      let container = inputEl;
+      for (let i = 0; i < 6 && container && container.parentElement; i += 1) {
+        container = container.parentElement;
+        const btns = Array.from(container.querySelectorAll('button, [role="button"]'))
+          .filter((b) => isVisible(b) && !isExtensionOwnUiElement(b));
+        if (btns.length >= 2) {
+          composerButtons = btns.slice(0, 16).map(describeBtn);
+          if (btns.length >= 4) break;
+        }
+      }
+      composerDom = {
+        visibilityState: typeof document !== 'undefined' ? (document.visibilityState || '') : '',
+        hasFocus: typeof document !== 'undefined' && typeof document.hasFocus === 'function' ? document.hasFocus() : false,
+        matchedSendButton: matchedSend ? describeBtn(matchedSend) : null,
+        composerButtons
+      };
+    } catch {}
     return {
       checkedAt: Date.now(),
       url: location.href,
@@ -1124,6 +1196,7 @@
         : [],
       selectorCounts,
       candidateChains,
+      composerDom,
       customElements: Object.fromEntries(Object.entries(customElements).slice(0, 80)),
       articleSamples
     };
@@ -2936,6 +3009,12 @@
     selection.addRange(range);
   }
 
+  function isStaleReverseDispatchDraft(text) {
+    const clean = sanitizeVisibleInputText(text);
+    if (!clean) return false;
+    return /\[本地反向派单任务\s*\|\s*origin:\s*local_caller\]/i.test(clean);
+  }
+
   async function clearEditableInput(el) {
     if (!el || !el.isConnected) {
       return { ok: false, remainingText: '', reason: 'input-disconnected' };
@@ -2949,15 +3028,61 @@
     }
     selectEditableContents(el);
     try {
-      document.execCommand?.('selectAll', false);
-    } catch {}
-    try {
       document.execCommand?.('delete', false);
     } catch {}
     await sleep(25);
     const afterExecVisible = getInputText(el);
     const afterExecRaw = sanitizeVisibleInputText(el.textContent || '');
     if (afterExecVisible.trim() !== '' || afterExecRaw.trim() !== '') {
+      selectEditableContents(el);
+      try {
+        if (typeof InputEvent === 'function') {
+          el.dispatchEvent?.(new InputEvent('beforeinput', {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            inputType: 'deleteContentBackward'
+          }));
+        }
+      } catch {}
+      try {
+        document.execCommand?.('selectAll', false);
+      } catch {}
+      try {
+        document.execCommand?.('delete', false);
+      } catch {}
+      await sleep(25);
+    }
+    const afterBeforeInputVisible = getInputText(el);
+    const afterBeforeInputRaw = sanitizeVisibleInputText(el.textContent || '');
+    if (afterBeforeInputVisible.trim() !== '' || afterBeforeInputRaw.trim() !== '') {
+      selectEditableContents(el);
+      try {
+        el.dispatchEvent?.(new KeyboardEvent('keydown', {
+          key: 'Backspace',
+          code: 'Backspace',
+          keyCode: 8,
+          which: 8,
+          bubbles: true,
+          cancelable: true,
+          composed: true
+        }));
+      } catch {}
+      try {
+        if (typeof InputEvent === 'function') {
+          el.dispatchEvent?.(new InputEvent('beforeinput', {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            inputType: 'deleteByCut'
+          }));
+        }
+      } catch {}
+      await sleep(20);
+    }
+    const afterCutVisible = getInputText(el);
+    const afterCutRaw = sanitizeVisibleInputText(el.textContent || '');
+    if (afterCutVisible.trim() !== '' || afterCutRaw.trim() !== '') {
       try {
         if (typeof el.replaceChildren === 'function') el.replaceChildren();
         else el.textContent = '';
@@ -3139,9 +3264,14 @@
 
   function isButtonEnabled(btn) {
     if (!btn || !btn.isConnected) return false;
+    if (typeof isExtensionOwnUiElement === 'function' && isExtensionOwnUiElement(btn)) return false;
     if (btn.disabled) return false;
     if (btn.getAttribute('aria-disabled') === 'true') return false;
     if (btn.hasAttribute('disabled')) return false;
+    try {
+      const style = typeof getComputedStyle === 'function' ? getComputedStyle(btn) : null;
+      if (style && style.pointerEvents === 'none') return false;
+    } catch {}
     return isVisible(btn);
   }
 
@@ -3234,8 +3364,32 @@
     }
   }
 
+  function dismissComposerPopupIfAny(input) {
+    if (!input || !input.isConnected || typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return false;
+    try {
+      const popups = document.querySelectorAll('[role="listbox"], [role="menu"], .mat-mdc-autocomplete-panel');
+      let hasVisiblePopup = false;
+      for (const popup of popups) {
+        if (typeof isExtensionOwnUiElement === 'function' && isExtensionOwnUiElement(popup)) continue;
+        if (popup.closest?.('header, nav, [role="navigation"]')) continue;
+        if (typeof isVisible === 'function' && isVisible(popup)) {
+          hasVisiblePopup = true;
+          break;
+        }
+      }
+      if (!hasVisiblePopup) return false;
+      const esc = { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true, composed: true };
+      input.dispatchEvent(new KeyboardEvent('keydown', esc));
+      input.dispatchEvent(new KeyboardEvent('keyup', esc));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function tryPressEnter(input) {
     if (!input || !input.isConnected) return false;
+    if (typeof dismissComposerPopupIfAny === 'function') dismissComposerPopupIfAny(input);
     const common = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
     input.focus();
     input.dispatchEvent(new KeyboardEvent('keydown', common));
@@ -3244,9 +3398,10 @@
     return true;
   }
 
-  async function waitForSendStarted() {
+  async function waitForSendStarted(timeoutMs = 2400) {
+    const waitBudget = Math.max(300, Number(timeoutMs) || 2400);
     const started = now();
-    while (now() - started < 2400) {
+    while (now() - started < waitBudget) {
       if (isGenerating()) return true;
       const input = findInput();
       if (input && getInputText(input).length === 0) return true;
@@ -3290,7 +3445,20 @@
     }
     const input = findInput();
     if (!input) return { ok: false, action: 'queued', reason: '未找到 Gemini 输入框', retryable: true };
-    if (hasBlockingDraftInput(input)) {
+    const initialInputText = getInputText(input);
+    const reverseExpected = isReverseDispatch ? String(item.callbackText || '').trim() : '';
+    const reuseSameReverseDraft = Boolean(
+      isReverseDispatch
+      && reverseExpected
+      && inputTextMatchesExpected(initialInputText, reverseExpected)
+    );
+    const staleReverseDraft = Boolean(
+      isReverseDispatch
+      && !reuseSameReverseDraft
+      && typeof isStaleReverseDispatchDraft === 'function'
+      && isStaleReverseDispatchDraft(initialInputText)
+    );
+    if (hasBlockingDraftInput(input) && !reuseSameReverseDraft && !staleReverseDraft) {
       const beforeLen = getInputText(input).length;
       recordFillDiag({
         callbackId: item.callbackId,
@@ -3374,31 +3542,47 @@
           retryable: false
         };
       }
-      if (hasBlockingDraftInput(currentInput)) {
-        recordFillDiag({
-          ...diagMeta,
-          stage: 'pre-check',
-          ok: false,
-          action: 'rejected-draft',
-          reason: '输入框已有未发送文本，已中止写入',
-          beforeLen: getInputText(currentInput).length,
-          inputTag: currentInput.tagName || ''
-        });
-        return { ok: false, action: 'rejected-draft', reason: '输入框已有未发送文本，已中止写入', retryable: false };
-      }
-      const fillResult = await fillInput(outgoingText, diagMeta);
-      wroteInThisAttempt = fillResult.wrote === true;
-      if (!fillResult.ok) {
-        if (wroteInThisAttempt) {
-          await cleanupOwnedFill(findInput(), outgoingText, targetChatUrl);
+      const canReuseCurrentReverseDraft = Boolean(
+        isReverseDispatch
+        && outgoingText
+        && inputTextMatchesExpected(getInputText(currentInput), outgoingText)
+      );
+      if (!canReuseCurrentReverseDraft) {
+        if (
+          isReverseDispatch
+          && typeof isStaleReverseDispatchDraft === 'function'
+          && isStaleReverseDispatchDraft(getInputText(currentInput))
+        ) {
+          await clearEditableInput(currentInput);
         }
-        return {
-          ok: false,
-          action: fillResult.action || 'fill-failed',
-          reason: fillResult.reason || '输入框未能填入文本',
-          retryable: fillResult.retryable === true,
-          fillDiag: fillResult
-        };
+        if (hasBlockingDraftInput(currentInput)) {
+          recordFillDiag({
+            ...diagMeta,
+            stage: 'pre-check',
+            ok: false,
+            action: 'rejected-draft',
+            reason: '输入框已有未发送文本，已中止写入',
+            beforeLen: getInputText(currentInput).length,
+            inputTag: currentInput.tagName || ''
+          });
+          return { ok: false, action: 'rejected-draft', reason: '输入框已有未发送文本，已中止写入', retryable: false };
+        }
+        const fillResult = await fillInput(outgoingText, diagMeta);
+        wroteInThisAttempt = fillResult.wrote === true;
+        if (!fillResult.ok) {
+          if (wroteInThisAttempt) {
+            await cleanupOwnedFill(findInput(), outgoingText, targetChatUrl);
+          }
+          return {
+            ok: false,
+            action: fillResult.action || 'fill-failed',
+            reason: fillResult.reason || '输入框未能填入文本',
+            retryable: fillResult.retryable === true,
+            fillDiag: fillResult
+          };
+        }
+      } else {
+        wroteInThisAttempt = true;
       }
       await sleep(SETTLE_AFTER_FILL_MS);
 
@@ -3485,11 +3669,19 @@
         return { ok: false, action: settled.action || 'rejected-draft', reason: settled.reason, retryable: false, fillDiag: lastFillDiag };
       }
 
+      const isHiddenTab = typeof document !== 'undefined' && document.visibilityState === 'hidden';
       const sendButtonWait = await waitForSendButton(SEND_WAIT_MS, targetChatUrl);
       if (sendButtonWait?.targetMismatch) {
         return { ok: false, action: 'rejected-target', reason: '等待发送按钮期间会话已切换，已中止发送', retryable: false };
       }
       let btn = sendButtonWait?.button || null;
+      if ((!btn || !isButtonEnabled(btn)) && (isReverseDispatch || isHiddenTab)) {
+        const extraWait = await waitForSendButton(6000, targetChatUrl);
+        if (extraWait?.targetMismatch) {
+          return { ok: false, action: 'rejected-target', reason: '等待发送按钮期间会话已切换，已中止发送', retryable: false };
+        }
+        if (extraWait?.button && isButtonEnabled(extraWait.button)) btn = extraWait.button;
+      }
       if (!btn || !isButtonEnabled(btn)) {
         await sleep(200);
         if (targetChatUrl && !isCurrentChatTarget(targetChatUrl)) {
@@ -3507,8 +3699,22 @@
           retryable: false
         };
       }
+      const sendDiag = {
+        sendBtnFound: Boolean(btn),
+        sendBtnEnabled: Boolean(btn && isButtonEnabled(btn)),
+        sendBtnId: String(btn?.id || ''),
+        sendBtnLabel: String(
+          btn?.getAttribute?.('aria-label')
+          || btn?.getAttribute?.('data-test-id')
+          || btn?.getAttribute?.('data-testid')
+          || btn?.getAttribute?.('title')
+          || ''
+        ).slice(0, 80),
+        sendMethod: ''
+      };
       sendAttempted = true;
       let clicked = tryClickSend(btn);
+      if (clicked) sendDiag.sendMethod = 'click';
       if (!clicked) {
         if (!isTargetAllowed()) {
           return {
@@ -3521,13 +3727,21 @@
         }
         btn = findSendButton();
         clicked = tryClickSend(btn);
+        if (clicked) {
+          sendDiag.sendBtnFound = true;
+          sendDiag.sendBtnEnabled = true;
+          sendDiag.sendBtnId = String(btn?.id || '');
+          sendDiag.sendMethod = 'click';
+        }
       }
       if (!clicked) {
         const current = findInput();
         tryPressEnter(current);
+        sendDiag.sendMethod = 'enter';
       }
 
-      const started = await waitForSendStarted();
+      const startWaitBudget = (isReverseDispatch || isHiddenTab) ? 4500 : 2400;
+      const started = await waitForSendStarted(startWaitBudget);
       if (!started) {
         const stillInput = findInput();
         if (stillInput && getInputText(stillInput).length > 0) {
@@ -3541,6 +3755,7 @@
               const cleaned = await cleanupOwnedFill(stillInput, outgoingText, targetChatUrl);
               recordFillDiag({
                 ...diagMeta,
+                ...sendDiag,
                 stage: 'send',
                 ok: false,
                 action: 'queued',
@@ -3557,16 +3772,37 @@
           // composer. Confirm the text is unchanged and only then retry the
           // send button once; never click the same button repeatedly.
           dispatchInputEvents(stillInput, getInputText(stillInput));
-          const lateWait = await waitForSendButton(SEND_WAIT_MS, targetChatUrl);
+          const lateWaitBudget = (isReverseDispatch || isHiddenTab) ? 4000 : SEND_WAIT_MS;
+          const lateWait = await waitForSendButton(lateWaitBudget, targetChatUrl);
           if (lateWait?.targetMismatch) {
             return { ok: false, action: 'rejected-target', reason: '兜底发送前检测到会话已切换，已中止发送', retryable: false };
           }
           if (lateWait?.button && isButtonEnabled(lateWait.button)) {
+            sendDiag.sendBtnFound = true;
+            sendDiag.sendBtnEnabled = true;
+            sendDiag.sendBtnId = String(lateWait.button?.id || '');
+            sendDiag.sendBtnLabel = String(
+              lateWait.button?.getAttribute?.('aria-label')
+              || lateWait.button?.getAttribute?.('data-test-id')
+              || lateWait.button?.getAttribute?.('data-testid')
+              || lateWait.button?.getAttribute?.('title')
+              || ''
+            ).slice(0, 80);
             tryClickSend(lateWait.button);
-            await sleep(300);
+            sendDiag.sendMethod = sendDiag.sendMethod ? `${sendDiag.sendMethod}+click` : 'click';
+            const lateStarted = await waitForSendStarted((isReverseDispatch || isHiddenTab) ? 2000 : 350);
+            if (!lateStarted && (isReverseDispatch || isHiddenTab)) {
+              const postClickInput = findInput();
+              if (postClickInput && !isGenerating() && inputTextMatchesExpected(getInputText(postClickInput), outgoingText)) {
+                tryPressEnter(postClickInput);
+                sendDiag.sendMethod = `${sendDiag.sendMethod}+enter`;
+                await waitForSendStarted(2000);
+              }
+            }
           } else {
             tryPressEnter(stillInput);
-            await sleep(300);
+            sendDiag.sendMethod = sendDiag.sendMethod ? `${sendDiag.sendMethod}+enter` : 'enter';
+            await waitForSendStarted((isReverseDispatch || isHiddenTab) ? 2500 : 350);
           }
         }
       }
@@ -3578,6 +3814,7 @@
         sendConfirmed = true;
         recordFillDiag({
           ...diagMeta,
+          ...sendDiag,
           stage: 'done',
           ok: true,
           action: 'sent',
@@ -3603,6 +3840,7 @@
         : '发送按钮未就绪或点击未生效，等待下一轮重试';
       recordFillDiag({
         ...diagMeta,
+        ...sendDiag,
         stage: 'send',
         ok: false,
         action: 'queued',

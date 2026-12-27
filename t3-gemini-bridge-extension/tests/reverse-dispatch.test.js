@@ -337,7 +337,258 @@ function loadReverseDispatchModule() {
   assert.match(view.reverseLine, /反向派单：1 运行中 · 2 排队/);
   assert.match(view.ariaLabel, /反向派单：1 运行中 · 2 排队/);
 
-  console.log('extension reverse-dispatch tests passed: SSE wiring, login redirect fail-fast, taskId dedupe, background worker tab autoDiscardable=false, reuse_worker, DOM 5s+3s fallback, and status dot tooltip');
+  // 8) Own-UI buttons (#t3-quick-continue-btn / #t3-append-continue-btn) must NEVER hijack findSendButton()
+  const makeMockBtn = (attrs = {}) => ({
+    tagName: attrs.tagName || 'BUTTON',
+    id: attrs.id || '',
+    className: attrs.className || '',
+    textContent: attrs.textContent || '',
+    disabled: Boolean(attrs.disabled),
+    isConnected: true,
+    getClientRects: () => [{ width: 32, height: 32 }],
+    getAttribute: (name) => (attrs.attributes && attrs.attributes[name] !== undefined ? attrs.attributes[name] : ''),
+    hasAttribute: (name) => Boolean(attrs.attributes && attrs.attributes[name] !== undefined),
+    closest: (sel) => {
+      if (sel.includes('data-t3-own-ui') && attrs.attributes?.['data-t3-own-ui'] === '1') return {};
+      if (sel.includes('header') && attrs.inHeader) return {};
+      return null;
+    }
+  });
+  const ownQuickBtn = makeMockBtn({
+    id: 't3-quick-continue-btn',
+    textContent: '快速续跑',
+    attributes: {
+      'data-t3-own-ui': '1',
+      title: '门禁模式：空闲且输入框为空时自动填入并发送'
+    }
+  });
+  const ownAppendBtn = makeMockBtn({
+    id: 't3-append-continue-btn',
+    textContent: '追加续跑',
+    attributes: {
+      'data-t3-own-ui': '1',
+      title: '无门禁模式：不发送，直接向输入框末尾追加续跑文本'
+    }
+  });
+  const realGeminiSendBtn = makeMockBtn({
+    tagName: 'DIV',
+    attributes: {
+      role: 'button',
+      'data-testid': 'send-button',
+      'aria-label': '发送消息'
+    }
+  });
+
+  let mockDomButtons = [ownQuickBtn, ownAppendBtn];
+  const sendFinderCtx = {
+    SEND_SELECTORS: [
+      'button.send-button',
+      'button[data-test-id="send-button"]',
+      'button[data-testid="send-button"]',
+      '[role="button"][data-testid*="send" i]',
+      'button[title*="发送"]'
+    ],
+    GEMINI_OWN_UI_IDS: new Set(['t3-quick-continue-btn', 't3-append-continue-btn']),
+    isOwnUiNode: (el) => Boolean(el && (el.id === 't3-quick-continue-btn' || el.id === 't3-append-continue-btn')),
+    isVisible: () => true,
+    getComputedStyle: () => ({ visibility: 'visible', display: 'inline-flex', opacity: '1', pointerEvents: 'auto' }),
+    document: {
+      querySelectorAll: (sel) => {
+        if (sel.includes('title*="发送"')) return mockDomButtons.filter((b) => b.getAttribute('title').includes('发送'));
+        if (sel.includes('data-testid*="send"')) return mockDomButtons.filter((b) => b.getAttribute('data-testid').includes('send'));
+        return [];
+      }
+    }
+  };
+  const sendFinderCode = [
+    extractFunction(contentSource, 'isExtensionOwnUiElement'),
+    extractFunction(contentSource, 'findFirstVisible'),
+    extractFunction(contentSource, 'findSendButton'),
+    extractFunction(contentSource, 'isButtonEnabled')
+  ].join('\n;\n');
+  vm.createContext(sendFinderCtx);
+  vm.runInContext(sendFinderCode, sendFinderCtx);
+
+  assert.equal(
+    sendFinderCtx.findSendButton(),
+    null,
+    '当真实发送按钮未出现时，findSendButton 绝不能误命中扩展自身的 #t3-quick-continue-btn 或 #t3-append-continue-btn'
+  );
+  assert.equal(sendFinderCtx.isButtonEnabled(ownQuickBtn), false, 'isButtonEnabled 必须拒绝扩展自身按钮');
+
+  mockDomButtons = [ownQuickBtn, ownAppendBtn, realGeminiSendBtn];
+  assert.equal(
+    sendFinderCtx.findSendButton(),
+    realGeminiSendBtn,
+    '出现真实 Gemini 发送按钮（含 role=button + data-testid）时应精准命中'
+  );
+
+  // 9) Background tab reverse dispatch: clears stale reverse-dispatch draft (not user draft), falls back to Enter when send button is hidden
+  const pendingCore = require('../pending-consumption-core.js');
+  let mockClock = 20000;
+  let enterCount = 0;
+  let hiddenGenerating = false;
+  let hiddenInputText = '@Local Windows Dev Mcp\n[本地反向派单任务 | origin: local_caller]\ntaskId: gw_stale999\nold task';
+  const hiddenDiag = [];
+  const hiddenEditable = {
+    tagName: 'DIV',
+    isConnected: true,
+    get innerText() { return hiddenInputText; },
+    set innerText(v) { hiddenInputText = String(v ?? ''); },
+    get textContent() { return hiddenInputText; },
+    set textContent(v) { hiddenInputText = String(v ?? ''); },
+    focus() {},
+    replaceChildren() { hiddenInputText = ''; },
+    dispatchEvent(evt) {
+      if (evt?.type === 'beforeinput' && evt?.inputType === 'deleteContentBackward') {
+        hiddenInputText = '';
+      }
+      if (evt?.type === 'keydown' && evt?.key === 'Enter') {
+        enterCount += 1;
+        hiddenInputText = '';
+        hiddenGenerating = true;
+      }
+      return true;
+    }
+  };
+  const hiddenCtx = {
+    SEND_WAIT_MS: 300,
+    SETTLE_AFTER_FILL_MS: 10,
+    FILLED_TEXT_WAIT_MS: 300,
+    INFLIGHT_SEND_LOCK_TTL_MS: 15000,
+    pendingConsumption: pendingCore,
+    processing: false,
+    autoContinueProgrammaticSend: false,
+    assistantBaselineReady: false,
+    lastFillDiag: null,
+    inFlightSendKeys: new Set(),
+    setTimeout,
+    clearTimeout,
+    now: () => mockClock,
+    sleep: async (ms) => { mockClock += ms; },
+    location: { hostname: 'gemini.google.com', href: 'https://gemini.google.com/app', pathname: '/app' },
+    isCurrentChatTarget: () => true,
+    findInput: () => hiddenEditable,
+    findSendButton: () => null,
+    isGenerating: () => hiddenGenerating,
+    busyReason: () => '',
+    isVisible: () => true,
+    getSettingsForMention: async () => ({ autoMentionEnabled: true, autoMentionToolName: 'Local Windows Dev Mcp' }),
+    withMentionPrefix: (toolName, bodyText) => pendingCore.applyMentionPrefix(toolName, bodyText),
+    setNativeValue: () => {},
+    selectEditableContents: () => {},
+    dispatchInputEvents: () => {},
+    showToast: () => {},
+    persistQueue: async () => {},
+    onDomActivity: () => {},
+    scheduleStableAssistantCheck: () => {},
+    recordFillDiag: (d) => { hiddenDiag.push(d); return d; },
+    KeyboardEvent: function KeyboardEvent(type, init = {}) { this.type = type; Object.assign(this, init); },
+    InputEvent: function InputEvent(type, init = {}) { this.type = type; Object.assign(this, init); },
+    window: { getSelection: () => null },
+    chrome: { storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} } } },
+    document: {
+      visibilityState: 'hidden',
+      querySelectorAll: () => [],
+      execCommand: (cmd, _ui, val) => {
+        // Simulate Lexical in background tab: execCommand('delete') fails, beforeinput clears it
+        if (cmd === 'delete') return false;
+        if (cmd === 'insertText') {
+          hiddenInputText = `${hiddenInputText}${val}`;
+          return true;
+        }
+        return true;
+      }
+    }
+  };
+  const hiddenFns = [
+    'isExtensionOwnUiElement',
+    'sanitizeVisibleInputText',
+    'normalizeInputComparable',
+    'inputTextMatchesExpected',
+    'getInputText',
+    'hasBlockingDraftInput',
+    'isOwnedExtensionDraft',
+    'isStaleReverseDispatchDraft',
+    'clearEditableInput',
+    'cleanupOwnedFill',
+    'fillInput',
+    'waitForFilledTextSettled',
+    'waitForSendButton',
+    'isButtonEnabled',
+    'tryClickSend',
+    'dismissComposerPopupIfAny',
+    'tryPressEnter',
+    'waitForSendStarted',
+    'isExpectedConversationMatched',
+    'processItem'
+  ];
+  vm.createContext(hiddenCtx);
+  vm.runInContext(hiddenFns.map((name) => extractFunction(contentSource, name)).join('\n;\n'), hiddenCtx);
+
+  const freshPrompt = '@Local Windows Dev Mcp\n[本地反向派单任务 | origin: local_caller]\ntaskId: gw_fresh888\n只读检查';
+  const hiddenSendRes = await hiddenCtx.processItem({
+    callbackId: 'reverse-gw_fresh888',
+    callbackText: freshPrompt,
+    mode: 'full',
+    autoSendAllowed: true,
+    manual: false,
+    reverseDispatch: true,
+    targetChatUrl: '',
+    event: { eventId: 'reverse-gw_fresh888', taskId: 'gw_fresh888' }
+  });
+  assert.equal(hiddenSendRes.ok, true, '后台新开 /app 标签页清理残留反向派单草稿后应通过 Enter 兜底成功发送');
+  assert.equal(hiddenSendRes.action, 'sent');
+  assert.equal(enterCount, 1, '无真实发送按钮时应触发 Enter 发送');
+  assert.equal(hiddenDiag[hiddenDiag.length - 1].sendMethod, 'enter');
+
+  // Real user draft on /app MUST still be protected even in reverseDispatch mode
+  hiddenGenerating = false;
+  hiddenInputText = '用户自己手写的未发送提问';
+  const userProtectedRes = await hiddenCtx.processItem({
+    callbackId: 'reverse-gw_user_guard',
+    callbackText: freshPrompt,
+    mode: 'full',
+    autoSendAllowed: true,
+    manual: false,
+    reverseDispatch: true,
+    targetChatUrl: '',
+    event: { eventId: 'reverse-gw_user_guard', taskId: 'gw_user_guard' }
+  });
+  assert.equal(userProtectedRes.ok, false);
+  assert.equal(userProtectedRes.action, 'rejected-draft', '用户手写草稿绝不能被误判为残留反向派单草稿而清空');
+  assert.equal(hiddenInputText, '用户自己手写的未发送提问');
+
+  // 10) background.js handleGeminiTaskDispatch retries once on retryable failure before ack_failed
+  let dispatchAttempt = 0;
+  bgCtx.chrome.tabs.create = async (opts) => {
+    const tab = { id: nextTabId++, url: rd.GEMINI_APP_URL, active: opts.active, status: 'complete' };
+    mockTabs.set(tab.id, tab);
+    return tab;
+  };
+  bgCtx.sendTabMessageWithTimeout = async (tabId, msg) => {
+    if (msg.type === 't3-gemini-status') return { ok: true, hasInput: true, url: mockTabs.get(tabId)?.url || '' };
+    if (msg.type === 't3-gemini-reverse-dispatch') {
+      dispatchAttempt += 1;
+      if (dispatchAttempt === 1) {
+        return { ok: false, action: 'queued', retryable: true, reason: '发送按钮未就绪，稍后重试' };
+      }
+      const tab = mockTabs.get(tabId);
+      if (tab) tab.url = 'https://gemini.google.com/app/retried778899';
+      return { ok: true, action: 'sent', taskId: msg.taskId, url: tab?.url || '' };
+    }
+    return { ok: true };
+  };
+  const retryDispatchRes = await bgCtx.handleGeminiTaskDispatch({
+    taskId: 'gw_retry_once',
+    wrappedPrompt: '@Local Windows Dev Mcp\nhello retry',
+    mode: 'new_chat'
+  });
+  assert.equal(retryDispatchRes.ok, true, 'retryable 失败后应自动重试一次并成功');
+  assert.equal(dispatchAttempt, 2);
+  assert.equal(retryDispatchRes.chatId, 'retried778899');
+
+  console.log('extension reverse-dispatch tests passed: SSE wiring, login redirect fail-fast, taskId dedupe, background worker tab autoDiscardable=false, reuse_worker, DOM 5s+3s fallback, own-UI send guard, stale draft cleanup, hidden-tab Enter fallback, retryable retry, and status dot tooltip');
 })().catch((err) => {
   console.error(err);
   process.exitCode = 1;

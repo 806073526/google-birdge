@@ -1667,7 +1667,10 @@ async function waitForGeminiWorkerTabReady(tabId, timeoutMs = 25000) {
         status = null;
       }
       if (status?.ok && status.hasInput) {
-        return { ok: true, tab, status };
+        if (tab.status === 'complete' || Date.now() - startedAt >= 8000) {
+          await sleep(350);
+          return { ok: true, tab, status };
+        }
       }
       if (!status && tab.status === 'complete') {
         await injectContentScript(tabId).catch(() => false);
@@ -1770,34 +1773,34 @@ async function handleGeminiTaskDispatch(payload) {
       return { ok: false, reason: ready.reason };
     }
 
-    let sendRes;
-    try {
-      sendRes = await sendTabMessageWithTimeout(
-        workerTabId,
-        {
-          type: 't3-gemini-reverse-dispatch',
-          taskId,
-          wrappedPrompt,
-          mode
-        },
-        25000
-      );
-    } catch (err) {
-      const injected = await injectContentScript(workerTabId).catch(() => false);
-      if (injected) {
-        sendRes = await sendTabMessageWithTimeout(
-          workerTabId,
-          {
-            type: 't3-gemini-reverse-dispatch',
-            taskId,
-            wrappedPrompt,
-            mode
-          },
-          25000
-        ).catch((retryErr) => ({ ok: false, reason: retryErr?.message || String(retryErr) }));
-      } else {
-        sendRes = { ok: false, reason: err?.message || String(err) };
+    const dispatchMessage = {
+      type: 't3-gemini-reverse-dispatch',
+      taskId,
+      wrappedPrompt,
+      mode
+    };
+    const sendReverseDispatchOnce = async () => {
+      try {
+        return await sendTabMessageWithTimeout(workerTabId, dispatchMessage, 45000);
+      } catch (err) {
+        const injected = await injectContentScript(workerTabId).catch(() => false);
+        if (injected) {
+          return await sendTabMessageWithTimeout(workerTabId, dispatchMessage, 45000)
+            .catch((retryErr) => ({ ok: false, reason: retryErr?.message || String(retryErr) }));
+        }
+        return { ok: false, reason: err?.message || String(err) };
       }
+    };
+
+    let sendRes = await sendReverseDispatchOnce();
+    if ((!sendRes?.ok || sendRes.action !== 'sent') && sendRes?.retryable === true) {
+      await appendDebugLog('gemini-task-send-retry', {
+        taskId,
+        reason: sendRes?.reason || '',
+        fillDiag: sendRes?.fillDiag || null
+      });
+      await sleep(1500);
+      sendRes = await sendReverseDispatchOnce();
     }
 
     if (!sendRes?.ok || sendRes.action !== 'sent') {
@@ -1806,7 +1809,11 @@ async function handleGeminiTaskDispatch(payload) {
         status: 'failed',
         error: errReason
       });
-      await appendDebugLog('gemini-task-send-failed', { taskId, reason: errReason });
+      await appendDebugLog('gemini-task-send-failed', {
+        taskId,
+        reason: errReason,
+        fillDiag: sendRes?.fillDiag || null
+      });
       await fetchServerBridgeStatus();
       await broadcastBridgeStatusToGeminiTabs();
       return { ok: false, reason: errReason };
