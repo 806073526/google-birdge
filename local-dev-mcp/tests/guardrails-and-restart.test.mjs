@@ -121,6 +121,8 @@ fs.writeFileSync(fakeNewExe, 'NEW-EXE-BINARY-V2', 'utf8');
 
 const execCalls = [];
 const spawnCalls = [];
+const reloadCalls = [];
+const fakeLocalEventToken = 'test-secret-local-event-token-never-expose';
 
 const testConfig = {
   allowedRoots: [repoRoot],
@@ -129,6 +131,7 @@ const testConfig = {
   magpieAllowedPrefixes: [],
   t3UsageTrayDir: fakeTrayDir,
   localDevMcpTaskName: '\\SelfWork local-dev-mcp',
+  localEventToken: fakeLocalEventToken,
   currentPid: 42424,
   restartExecFile: async (file, args) => {
     execCalls.push({ file, args });
@@ -137,6 +140,16 @@ const testConfig = {
   restartSpawnDetached: (file, args, opts) => {
     spawnCalls.push({ file, args, cwd: opts?.cwd });
     return { pid: 55555 };
+  },
+  reloadExtension: (opts) => {
+    reloadCalls.push(opts);
+    return {
+      ok: true,
+      event: 'extension-reload',
+      requestedAt: '2026-12-27T04:40:00.000Z',
+      clients: 2,
+      sseClients: 2
+    };
   }
 };
 
@@ -197,6 +210,18 @@ try {
     () => restartLocalApp({ app: 'local-dev-mcp', replaceFromNew: true }, testConfig),
     /only supported for app="t3-usage-tray"/
   );
+  await assert.rejects(
+    () => restartLocalApp({ app: 't3-gemini-bridge-extension', replaceFromNew: true }, testConfig),
+    /only supported for app="t3-usage-tray"/
+  );
+  await assert.rejects(
+    () => restartLocalApp({ app: 'reload-extension', replaceFromNew: true }, testConfig),
+    /only supported for app="t3-usage-tray"/
+  );
+  await assert.rejects(
+    () => restartLocalApp({ app: 't3-gemini-bridge-extension' }, {}),
+    /Extension reload handler is not attached/
+  );
   // MCP schema also rejects illegal app values
   const illegalMcpRes = await client.callTool({
     name: 'restart_local_app',
@@ -236,6 +261,39 @@ try {
   assert.equal(spawnCalls[1].file, 'powershell.exe');
   assert.match(spawnCalls[1].args.join(' '), /SelfWork local-dev-mcp/);
   assert.match(spawnCalls[1].args.join(' '), /42424/);
+
+  // 8) restart_local_app for t3-gemini-bridge-extension and alias reload-extension
+  const extReloadRes = await client.callTool({
+    name: 'restart_local_app',
+    arguments: { app: 't3-gemini-bridge-extension' }
+  });
+  assert.equal(Boolean(extReloadRes.isError), false, extReloadRes.content[0].text);
+  assert.doesNotMatch(extReloadRes.content[0].text, new RegExp(fakeLocalEventToken), '不得暴露 localEventToken');
+  const extReloadJson = JSON.parse(extReloadRes.content[0].text);
+  assert.equal(extReloadJson.ok, true);
+  assert.equal(extReloadJson.app, 't3-gemini-bridge-extension');
+  assert.equal(extReloadJson.requestedApp, undefined);
+  assert.equal(extReloadJson.event, 'extension-reload');
+  assert.equal(extReloadJson.sseClients, 2);
+  assert.equal(extReloadJson.delivered, true);
+  assert.equal(reloadCalls.length, 1);
+  assert.equal(reloadCalls[0].requestedApp, 't3-gemini-bridge-extension');
+
+  const aliasReloadRes = await client.callTool({
+    name: 'restart_local_app',
+    arguments: { app: 'reload-extension' }
+  });
+  assert.equal(Boolean(aliasReloadRes.isError), false, aliasReloadRes.content[0].text);
+  assert.doesNotMatch(aliasReloadRes.content[0].text, new RegExp(fakeLocalEventToken), '别名热重载不得暴露 localEventToken');
+  const aliasReloadJson = JSON.parse(aliasReloadRes.content[0].text);
+  assert.equal(aliasReloadJson.ok, true);
+  assert.equal(aliasReloadJson.app, 't3-gemini-bridge-extension');
+  assert.equal(aliasReloadJson.requestedApp, 'reload-extension');
+  assert.equal(aliasReloadJson.event, 'extension-reload');
+  assert.equal(aliasReloadJson.sseClients, 2);
+  assert.equal(aliasReloadJson.delivered, true);
+  assert.equal(reloadCalls.length, 2);
+  assert.equal(reloadCalls[1].requestedApp, 'reload-extension');
 
   console.log('guardrails & restart_local_app tests passed: sensitive files blocked, extension/docs rw allowed, local-dev-mcp/src read-only enforced, restart_local_app whitelist verified');
 } finally {

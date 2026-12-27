@@ -474,6 +474,24 @@ function broadcastLocalSseEvent(eventName, payload) {
   }
 }
 
+function triggerExtensionReload(reason = 'local-dev-mcp') {
+  const requestedAt = new Date().toISOString();
+  const payload = {
+    reason: String(reason || 'local-dev-mcp'),
+    requestedAt
+  };
+  broadcastLocalSseEvent('extension-reload', payload);
+  return {
+    ok: true,
+    event: 'extension-reload',
+    reason: payload.reason,
+    requestedAt,
+    clients: localEventClients.size,
+    sseClients: localEventClients.size
+  };
+}
+config.reloadExtension = (opts = {}) => triggerExtensionReload(opts?.reason || 'restart_local_app');
+
 function handleMonitorDispatched(payload) {
   const fallbackContext = payload?.ambiguousSource
     ? { sourceUrl: '', sourceChatId: '', sourceTitle: '', sourceHost: '' }
@@ -947,12 +965,14 @@ app.post('/local/t3-events/submit', express.text({ type: '*/*', limit: '64kb' })
 });
 
 app.post('/local/t3-events/reload-extension', (_req, res) => {
-  const payload = {
-    reason: 'local-dev-mcp',
-    requestedAt: new Date().toISOString()
-  };
-  broadcastLocalSseEvent('extension-reload', payload);
-  res.status(200).json({ ok: true, event: 'extension-reload', clients: localEventClients.size });
+  const result = triggerExtensionReload('local-dev-mcp');
+  res.status(200).json({
+    ok: true,
+    event: result.event,
+    clients: result.clients,
+    sseClients: result.sseClients,
+    requestedAt: result.requestedAt
+  });
 });
 
 app.post('/local/t3-events/debug-state', express.text({ type: '*/*', limit: '256kb' }), (req, res) => {

@@ -308,6 +308,7 @@ async function collectDebugStateSnapshot({ includeLiveTab = false } = {}) {
       maxAutoPerThread: Number(effectiveSettings.maxAutoPerThread) || 5,
       autoContinueEnabled: effectiveSettings.autoContinueEnabled !== false,
       autoContinueMaxStreak: Math.min(2000, Math.max(1, Number(effectiveSettings.autoContinueMaxStreak) || 2000)),
+      autoApproveEnabled: effectiveSettings.autoApproveEnabled !== false,
       autoMentionEnabled: effectiveSettings.autoMentionEnabled !== false,
       autoMentionToolName: effectiveSettings.autoMentionToolName || ''
     },

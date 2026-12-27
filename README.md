@@ -176,7 +176,7 @@ Register-ScheduledTask -TaskName 'LocalDevMCP frpc' `
 - 基于 `realpath` 严格校验所有文件读写、搜索和命令执行必须处于 `allowedRoots` 白名单目录内。
 - 严格拒绝访问敏感文件/目录：`local-dev-mcp/data/`（含 `config.json` 与运行时 `*.json`）、`local-dev-mcp/logs/`、`local-dev-mcp/src/config.js`、`frpc/frpc.toml`、`auth-state.json`、`orca-runtime.json`、`.env`/`.env.*`（放行 `.env.example` / `.env.sample` / `.env.template`）及 `*.key`/`*.pem`/`*.p12`/`*.pfx` 等凭据文件。
 - 对 `local-dev-mcp/src` 仅开放只读读取并禁止写入；放行 `t3-gemini-bridge-extension/` 与 `docs/` 的正常读写。
-- 拦截高危系统命令、递归删除、跨盘符跳转与环境变量注入；修改文件前自动生成检查点快照，支持 `list_checkpoints` / `rollback_checkpoint` 一键回滚；提供严格白名单重启工具 `restart_local_app`（仅允许 `t3-usage-tray` 与 `local-dev-mcp`）。
+- 拦截高危系统命令、递归删除、跨盘符跳转与环境变量注入；修改文件前自动生成检查点快照，支持 `list_checkpoints` / `rollback_checkpoint` 一键回滚；提供严格白名单重启/热重载工具 `restart_local_app`（仅允许 `t3-usage-tray`、`local-dev-mcp` 与 `t3-gemini-bridge-extension` / 别名 `reload-extension`）。
 - 可选接入本机 Magpie MCP Hub（`magpie_list_tools` / `magpie_call_tool`，强制拦截 `run_code`）与本机 T3 Code / Orca 编排交接（`t3_*` / `orca_*`）。
 
 ---

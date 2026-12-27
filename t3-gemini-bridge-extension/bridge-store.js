@@ -40,6 +40,7 @@ const DEFAULT_SETTINGS = {
   boundTabUrl: '',
   autoContinueEnabled: true,
   autoContinueMaxStreak: DEFAULT_AUTO_CONTINUE_MAX_STREAK,
+  autoApproveEnabled: true,
   autoMentionEnabled: true,
   autoMentionToolName: 'Local Windows Dev Mcp',
   autoAppendChatAnchor: true,

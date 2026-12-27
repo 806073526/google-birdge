@@ -48,6 +48,12 @@ await schemaServer.close();
 const sendTool = schemaTools.find((tool) => tool.name === 't3_thread_send');
 assert.deepEqual(sendTool?.inputSchema?.properties?.delivery?.enum, ['follow', 'queue', 'steer', 'restart'], 't3_thread_send 应暴露 delivery 枚举');
 assert.ok(!sendTool.inputSchema.required?.includes('delivery'), 'delivery 必须为可选参数');
+const restartTool = schemaTools.find((tool) => tool.name === 'restart_local_app');
+assert.deepEqual(
+  restartTool?.inputSchema?.properties?.app?.enum,
+  ['t3-usage-tray', 'local-dev-mcp', 't3-gemini-bridge-extension', 'reload-extension'],
+  'restart_local_app 应暴露包含扩展热重载目标与别名的白名单枚举'
+);
 
 const expectedLocalT3 = ['t3_reply_web'];
 const cloudT3Tools = [

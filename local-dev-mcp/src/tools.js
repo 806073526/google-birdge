@@ -951,9 +951,9 @@ export function registerDevTools(rawServer, config) {
     'restart_local_app',
     {
       title: 'Restart Whitelisted Local App',
-      description: `Strictly whitelisted restart tool for local companion apps (${ALLOWED_RESTART_APPS.join(', ')}). Rejects any non-whitelisted app, path, or command. For "t3-usage-tray", optionally replaces dist/t3-usage-tray.exe from dist/t3-usage-tray-new.exe before restarting; for "local-dev-mcp", schedules a smooth restart via Windows Scheduled Task "\\SelfWork local-dev-mcp".`,
+      description: `Strictly whitelisted restart/reload tool for local companion apps (${ALLOWED_RESTART_APPS.join(', ')}). Rejects any non-whitelisted app, path, or command. For "t3-usage-tray", optionally replaces dist/t3-usage-tray.exe from dist/t3-usage-tray-new.exe before restarting; for "local-dev-mcp", schedules a smooth restart via Windows Scheduled Task "\\SelfWork local-dev-mcp"; for "t3-gemini-bridge-extension" (alias "reload-extension"), pushes an in-process Chrome extension hot-reload SSE event and returns sseClients status without exposing localEventToken.`,
       inputSchema: {
-        app: z.enum(ALLOWED_RESTART_APPS).describe('Whitelisted local app target: "t3-usage-tray" or "local-dev-mcp"'),
+        app: z.enum(ALLOWED_RESTART_APPS).describe('Whitelisted local app target: "t3-usage-tray", "local-dev-mcp", or "t3-gemini-bridge-extension" (alias "reload-extension")'),
         replaceFromNew: z.boolean().optional().describe('Only for "t3-usage-tray": overwrite dist/t3-usage-tray.exe with dist/t3-usage-tray-new.exe before restarting (default false)')
       },
       annotations: { destructiveHint: false }

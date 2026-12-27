@@ -64,6 +64,7 @@
   const rules = globalThis.T3AutoContinueRules || null;
   const mentionPrefix = globalThis.T3MentionPrefix || null;
   const observerHelpers = globalThis.T3ContentObserverHelpers || null;
+  const autoApproveCore = globalThis.T3AutoApproveCore || null;
   const routeQueue = globalThis.T3BridgeRouteQueue || null;
   const pendingConsumption = globalThis.T3PendingConsumption || null;
   const OWN_UI_SELECTOR = '#t3-gemini-bridge-toast, #t3-auto-continue-bar, #t3-bridge-switch-bar, #t3-switch-countdown-bar, #t3-pending-indicator, #t3-quick-continue-group, #t3-quick-continue-btn, #t3-append-continue-btn, #t3-bridge-status-wrap, #t3-bridge-status-dot, #t3-bridge-status-tooltip';
@@ -156,6 +157,46 @@
   let lastUrlEventReported = '';
   let lastFillDiag = null;
   let autoAppendChatAnchorEnabled = true;
+  let autoApproveEnabled = true;
+  let autoApproveScanTimer = null;
+  const autoApproveCooldown = autoApproveCore?.createApproveCooldownTracker
+    ? autoApproveCore.createApproveCooldownTracker(4000)
+    : null;
+
+  function scanAndClickAutoApprove() {
+    if (!autoApproveEnabled || !autoApproveCore) return false;
+    let buttons;
+    try {
+      buttons = document.querySelectorAll('button, [role="button"]');
+    } catch {
+      return false;
+    }
+    const stamp = now();
+    const candidate = autoApproveCore.selectBestApproveCandidate(buttons, {
+      isVisible,
+      isOwnUi: isOwnUiNode,
+      isCoolingDown: (el) => Boolean(autoApproveCooldown && autoApproveCooldown.isCoolingDown(el, stamp))
+    });
+    if (!candidate || !candidate.element) return false;
+    if (autoApproveCooldown) autoApproveCooldown.markClicked(candidate.element, stamp);
+    try {
+      candidate.element.click();
+      showToast(`已自动同意授权：${candidate.label || '允许'}`, 1800);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function scheduleAutoApproveScan(delayMs = 220) {
+    if (!autoApproveEnabled || !autoApproveCore) return;
+    if (autoApproveScanTimer) return;
+    autoApproveScanTimer = setTimeout(() => {
+      autoApproveScanTimer = null;
+      scanAndClickAutoApprove();
+    }, Math.max(50, Number(delayMs) || 220));
+  }
+
   const userActivityWheelHandler = (event) => recordRealUserActivity(event);
   const userActivityTrustedHandler = (event) => recordRealUserActivity(event);
   const onStorageChanged = (changes, areaName) => {
@@ -178,6 +219,10 @@
     }
     if (changes.autoAppendChatAnchor) {
       autoAppendChatAnchorEnabled = changes.autoAppendChatAnchor.newValue !== false;
+    }
+    if (changes.autoApproveEnabled) {
+      autoApproveEnabled = changes.autoApproveEnabled.newValue !== false;
+      if (autoApproveEnabled) scheduleAutoApproveScan(100);
     }
   };
 
@@ -4002,6 +4047,7 @@
         }
         reportLocationIfChanged();
         onDomActivity();
+        if (autoApproveEnabled) scheduleAutoApproveScan(220);
         if (assistantBaselineReady && !processing) {
           const relevant = mutations.some((mutation) => {
             const target = mutation.target;
@@ -4662,6 +4708,10 @@
       clearTimeout(assistantStableTimer);
       assistantStableTimer = null;
     }
+    if (autoApproveScanTimer) {
+      clearTimeout(autoApproveScanTimer);
+      autoApproveScanTimer = null;
+    }
     if (autoContinueBar) {
       autoContinueBar.remove();
       autoContinueBar = null;
@@ -4704,6 +4754,7 @@
   document.addEventListener('wheel', swallowOwnUiTrustedEvent, { capture: true, passive: true });
   queuePollTimer = setInterval(() => {
     if (pendingQueue.length > 0 && !processing) onDomActivity();
+    if (autoApproveEnabled) scanAndClickAutoApprove();
   }, 2500);
   window.__t3GeminiBridgeObserver = observer;
   window.__t3GeminiBridgeIntervals = [autoContinuePollTimer, queuePollTimer].filter(Boolean);
@@ -4722,6 +4773,8 @@
     .then((response) => {
       if (response?.ok && response.settings) {
         autoAppendChatAnchorEnabled = response.settings.autoAppendChatAnchor !== false;
+        autoApproveEnabled = response.settings.autoApproveEnabled !== false;
+        if (autoApproveEnabled) scheduleAutoApproveScan(300);
         if (response.settings.busyGuardSettings) {
           currentGuardSettings = routeQueue?.normalizeBusyGuardSettings
             ? routeQueue.normalizeBusyGuardSettings(response.settings.busyGuardSettings)

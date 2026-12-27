@@ -30,6 +30,7 @@ const els = {
   deliveryInfo: document.getElementById('deliveryInfo'),
   queueInfo: document.getElementById('queueInfo'),
   autoContinueEnabled: document.getElementById('autoContinueEnabled'),
+  autoApproveEnabled: document.getElementById('autoApproveEnabled'),
   autoContinueMaxStreak: document.getElementById('autoContinueMaxStreak'),
   btnResetAutoContinue: document.getElementById('btnResetAutoContinue'),
   autoContinueStreak: document.getElementById('autoContinueStreak'),
@@ -283,6 +284,7 @@ async function refreshState() {
     renderMode(settings);
     renderCounts(state.counts);
     if (els.autoContinueEnabled) els.autoContinueEnabled.checked = settings.autoContinueEnabled !== false;
+    if (els.autoApproveEnabled) els.autoApproveEnabled.checked = settings.autoApproveEnabled !== false;
     if (els.autoContinueMaxStreak && document.activeElement !== els.autoContinueMaxStreak) {
       els.autoContinueMaxStreak.value = String(Math.min(2000, Math.max(1, Number(settings.autoContinueMaxStreak) || 2000)));
     }
@@ -392,6 +394,12 @@ els.autoContinueEnabled?.addEventListener('change', () => {
   persistSettings(
     { autoContinueEnabled: els.autoContinueEnabled.checked },
     els.autoContinueEnabled.checked ? '已开启自动续跑' : '已关闭自动续跑'
+  );
+});
+els.autoApproveEnabled?.addEventListener('change', () => {
+  persistSettings(
+    { autoApproveEnabled: els.autoApproveEnabled.checked },
+    els.autoApproveEnabled.checked ? '已开启自动同意页面允许/确认按钮' : '已关闭自动同意页面允许/确认按钮'
   );
 });
 els.autoContinueMaxStreak?.addEventListener('change', () => {

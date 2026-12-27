@@ -3,7 +3,12 @@ import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { isInsideRoot } from './guardrails.js';
 
-export const ALLOWED_RESTART_APPS = Object.freeze(['t3-usage-tray', 'local-dev-mcp']);
+export const ALLOWED_RESTART_APPS = Object.freeze([
+  't3-usage-tray',
+  'local-dev-mcp',
+  't3-gemini-bridge-extension',
+  'reload-extension'
+]);
 
 const DEFAULT_T3_USAGE_TRAY_DIR = 'E:\\selfWork\\t3-usage-tray';
 const DEFAULT_LOCAL_DEV_MCP_TASK_NAME = '\\SelfWork local-dev-mcp';
@@ -157,6 +162,34 @@ async function restartLocalDevMcp({ replaceFromNew = false }, config = {}) {
   };
 }
 
+async function reloadChromeExtension({ replaceFromNew = false, requestedApp = 't3-gemini-bridge-extension' }, config = {}) {
+  if (replaceFromNew) {
+    throw new Error('replaceFromNew is only supported for app="t3-usage-tray".');
+  }
+  if (typeof config.reloadExtension !== 'function') {
+    throw new Error('Extension reload handler is not attached.');
+  }
+
+  const reloadResult = await config.reloadExtension({
+    reason: 'restart_local_app',
+    requestedApp
+  });
+  const sseClients = Number.isFinite(Number(reloadResult?.sseClients))
+    ? Number(reloadResult.sseClients)
+    : (Number.isFinite(Number(reloadResult?.clients)) ? Number(reloadResult.clients) : 0);
+
+  return {
+    ok: true,
+    app: 't3-gemini-bridge-extension',
+    ...(requestedApp !== 't3-gemini-bridge-extension' ? { requestedApp } : {}),
+    action: 'extension-reload',
+    event: String(reloadResult?.event || 'extension-reload'),
+    requestedAt: String(reloadResult?.requestedAt || new Date().toISOString()),
+    sseClients,
+    delivered: sseClients > 0
+  };
+}
+
 export async function restartLocalApp(args = {}, config = {}) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
     throw new Error('Access denied: invalid restart_local_app arguments.');
@@ -179,6 +212,9 @@ export async function restartLocalApp(args = {}, config = {}) {
   }
   if (app === 'local-dev-mcp') {
     return restartLocalDevMcp({ replaceFromNew }, config);
+  }
+  if (app === 't3-gemini-bridge-extension' || app === 'reload-extension') {
+    return reloadChromeExtension({ replaceFromNew, requestedApp: app }, config);
   }
   throw new Error(`Access denied: unsupported app "${app}".`);
 }
