@@ -24,6 +24,7 @@ fs.mkdirSync(projectDir, { recursive: true });
 fs.mkdirSync(dataDir, { recursive: true });
 
 let fakeNowMs = Date.parse('2026-12-27T04:00:00.000Z');
+let fakeActiveChat = null;
 const orcaCalls = [];
 const t3Calls = [];
 const sseEvents = [];
@@ -38,6 +39,7 @@ const config = {
   geminiTaskWatchdogIntervalMs: 5000,
   geminiTaskMentionName: 'Local Windows Dev Mcp',
   now: () => fakeNowMs,
+  getActiveGeminiChat: () => fakeActiveChat,
   geminiTaskOrcaSender: async (params) => {
     orcaCalls.push(params);
     return { ok: true };
@@ -243,6 +245,117 @@ try {
   // Cancel t6 to leave queue clean for client MCP test
   manager.cancelTask(t6.taskId, 'cleanup');
 
+  // 8.5) Strict binding regression (gw_a307fe7b dom_fallback cross-talk guard)
+  const tBound = manager.dispatchTask({
+    prompt: '严格绑定回归测试',
+    projectPath: projectDir,
+    mode: 'new_chat',
+    caller: { type: 'codex' }
+  });
+  const boundAck = await manager.ackTask(tBound.taskId, {
+    status: 'running',
+    workerTabId: 101,
+    chatUrl: 'https://gemini.google.com/app/8eac98d44eba713e'
+  });
+  assert.equal(boundAck.task.workerTabId, 101);
+  assert.equal(boundAck.task.chatId, '8eac98d44eba713e');
+
+  const wrongChatAck = await manager.ackTask(tBound.taskId, {
+    status: 'running',
+    workerTabId: 101,
+    chatUrl: 'https://gemini.google.com/app/295b6a9c9363f821'
+  });
+  assert.equal(wrongChatAck.rejected, true, '已绑定 chatId 后不得被其他会话 ack 覆盖');
+  assert.equal(wrongChatAck.reason, 'chatId-mismatch');
+  assert.equal(manager.getTask(tBound.taskId).chatUrl, 'https://gemini.google.com/app/8eac98d44eba713e');
+
+  const wrongTabAck = await manager.ackTask(tBound.taskId, {
+    status: 'running',
+    workerTabId: 202,
+    chatUrl: 'https://gemini.google.com/app/8eac98d44eba713e'
+  });
+  assert.equal(wrongTabAck.rejected, true, '已绑定 workerTabId 后不得被其他标签页 ack 覆盖');
+  assert.equal(wrongTabAck.reason, 'workerTabId-mismatch');
+
+  const wrongChatFb = await manager.fallbackCompleteTask(tBound.taskId, {
+    workerTabId: 101,
+    chatUrl: 'https://gemini.google.com/app/295b6a9c9363f821',
+    text: 'AI排班无关总结'
+  });
+  assert.equal(wrongChatFb.rejected, true, '无关会话绝不能触发 fallback-complete 覆盖原任务');
+  assert.equal(wrongChatFb.reason, 'chatId-mismatch');
+  assert.equal(manager.getTask(tBound.taskId).status, 'running');
+  assert.equal(manager.getTask(tBound.taskId).chatUrl, 'https://gemini.google.com/app/8eac98d44eba713e');
+
+  const wrongTabFb = await manager.fallbackCompleteTask(tBound.taskId, {
+    workerTabId: 202,
+    chatUrl: 'https://gemini.google.com/app/8eac98d44eba713e',
+    text: '串台标签页总结'
+  });
+  assert.equal(wrongTabFb.rejected, true, '非绑定 workerTabId 绝不能触发 fallback-complete');
+  assert.equal(wrongTabFb.reason, 'workerTabId-mismatch');
+  assert.equal(manager.getTask(tBound.taskId).status, 'running');
+
+  const validFb = await manager.fallbackCompleteTask(tBound.taskId, {
+    workerTabId: 101,
+    chatUrl: 'https://gemini.google.com/app/8eac98d44eba713e',
+    text: '原绑定标签页合法兜底完成'
+  });
+  assert.equal(validFb.task.status, 'completed');
+  assert.equal(validFb.task.chatId, '8eac98d44eba713e');
+
+  // 8.6) continue_chat / chatUrl / continueTaskId / activeChat fallback / smooth degrade
+  const tContUrl = manager.dispatchTask({
+    prompt: '按显式 chatUrl 续接',
+    projectPath: projectDir,
+    chatUrl: 'https://gemini.google.com/u/0/app/explicit9988',
+    caller: { type: 'codex' }
+  });
+  assert.equal(tContUrl.mode, 'continue_chat');
+  assert.equal(tContUrl.targetChatUrl, 'https://gemini.google.com/app/explicit9988');
+  assert.equal(tContUrl.targetChatId, 'explicit9988');
+  assert.equal(sseEvents[sseEvents.length - 1].targetChatUrl, 'https://gemini.google.com/app/explicit9988');
+  await manager.reportTask(tContUrl.taskId, { status: 'completed', summary: 'url续接完成' });
+
+  const tContTask = manager.dispatchTask({
+    prompt: '按 continueTaskId 续接',
+    projectPath: projectDir,
+    mode: 'continue_chat',
+    continueTaskId: tBound.taskId,
+    caller: { type: 'codex' }
+  });
+  assert.equal(tContTask.mode, 'continue_chat');
+  assert.equal(tContTask.continueTaskId, tBound.taskId);
+  assert.equal(tContTask.targetChatUrl, 'https://gemini.google.com/app/8eac98d44eba713e');
+  assert.equal(sseEvents[sseEvents.length - 1].targetChatUrl, 'https://gemini.google.com/app/8eac98d44eba713e');
+  manager.cancelTask(tContTask.taskId, 'cleanup');
+
+  fakeActiveChat = {
+    chatId: 'active776655',
+    sourceUrl: 'https://gemini.google.com/app/active776655',
+    title: '当前活跃会话'
+  };
+  const tContActive = manager.dispatchTask({
+    prompt: '回退到 activeGeminiChatStore 续接',
+    projectPath: projectDir,
+    mode: 'continue_chat',
+    caller: { type: 'codex' }
+  });
+  assert.equal(tContActive.mode, 'continue_chat');
+  assert.equal(tContActive.targetChatUrl, 'https://gemini.google.com/app/active776655');
+  manager.cancelTask(tContActive.taskId, 'cleanup');
+
+  fakeActiveChat = null;
+  const tContDegrade = manager.dispatchTask({
+    prompt: '无可用会话时平滑降级为 new_chat',
+    projectPath: projectDir,
+    mode: 'continue_chat',
+    caller: { type: 'codex' }
+  });
+  assert.equal(tContDegrade.mode, 'new_chat', '无法解析任何续接目标时应平滑降级为 new_chat');
+  assert.equal(tContDegrade.targetChatUrl, '');
+  manager.cancelTask(tContDegrade.taskId, 'cleanup');
+
   await devClient.close();
   await devServer.close();
 
@@ -371,6 +484,24 @@ try {
   // Format check
   const formatted = formatReverseDispatchCallbackMessage(manager.getTask(dispatchedTaskId));
   assert.match(formatted, /\[Gemini网页端回调\]\[COMPLETED\]/);
+
+  // MCP gemini_web_dispatch with mode=continue_chat + chatUrl + continueTaskId
+  const mcpContinueUrlRes = await mcpClient.callTool({
+    name: 'gemini_web_dispatch',
+    arguments: {
+      prompt: 'MCP 续接原会话',
+      projectPath: projectDir,
+      callerType: 'codex',
+      mode: 'continue_chat',
+      chatUrl: 'https://gemini.google.com/app/mcpcont1122',
+      title: 'MCP continue_chat'
+    }
+  });
+  assert.ok(!mcpContinueUrlRes.isError);
+  assert.match(mcpContinueUrlRes.content[0].text, /mode: continue_chat/);
+  assert.match(mcpContinueUrlRes.content[0].text, /targetChatUrl: https:\/\/gemini\.google\.com\/app\/mcpcont1122/);
+  const mcpContId = /^taskId:\s*(gw_\S+)/m.exec(mcpContinueUrlRes.content[0].text)?.[1];
+  if (mcpContId) manager.cancelTask(mcpContId, 'cleanup');
 
   await mcpClient.close();
   await clientMcpServer.close();

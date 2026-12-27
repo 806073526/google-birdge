@@ -27,7 +27,7 @@
   "content_scripts": [
     {
       "matches": ["https://gemini.google.com/*"],
-      "js": ["route-queue-core.js", "pending-consumption-core.js", "auto-continue-rules.js", "mention-prefix.js", "content-observer.js", "auto-approve-core.js", "content.js"],
+      "js": ["route-queue-core.js", "pending-consumption-core.js", "auto-continue-rules.js", "mention-prefix.js", "content-observer.js", "auto-approve-core.js", "floating-panel-core.js", "floating-panel-view.js", "content.js"],
       "run_at": "document_idle"
     }
   ]

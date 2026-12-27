@@ -127,6 +127,8 @@ function formatTaskDetail(task, extraLines = []) {
     task.mode ? `mode: ${task.mode}` : null,
     task.projectPath ? `projectPath: ${task.projectPath}` : null,
     task.caller?.type ? `caller: ${task.caller.type}${task.caller.sessionId ? ` (${task.caller.sessionId})` : ''}${task.caller.bot ? ` bot=${task.caller.bot}` : ''}` : null,
+    task.targetChatUrl && task.targetChatUrl !== task.chatUrl ? `targetChatUrl: ${task.targetChatUrl}` : null,
+    task.continueTaskId ? `continueTaskId: ${task.continueTaskId}` : null,
     task.chatUrl ? `chatUrl: ${task.chatUrl}` : null,
     task.createdAt ? `createdAt: ${task.createdAt}` : null,
     task.startedAt ? `startedAt: ${task.startedAt}` : null,
@@ -155,7 +157,9 @@ export function registerGeminiWebClientTools(server, options = {}) {
         projectPath: z.string().min(1).describe('Absolute project directory path inside local-dev-mcp allowedRoots'),
         callerType: z.enum(['orca', 't3', 'codex', 'manual']).optional().describe('Caller type for callback wakeup: "orca", "t3", "codex", or "manual" (default "manual")'),
         callerSessionId: z.string().optional().describe('Originating Orca sessionId (or T3 threadId when callerType="t3") for automatic callback wakeup'),
-        mode: z.enum(['new_chat', 'reuse_worker']).optional().describe('Tab mode in Chrome: "new_chat" (default, opens background tab) or "reuse_worker" (reuses dedicated worker tab)'),
+        mode: z.enum(['new_chat', 'reuse_worker', 'continue_chat']).optional().describe('Tab mode in Chrome: "new_chat" (default, opens background tab), "reuse_worker" (reuses dedicated worker tab), or "continue_chat" (continues an existing Gemini conversation via chatUrl/continueTaskId/activeChat)'),
+        chatUrl: z.string().optional().describe('Optional Gemini Web chat URL to continue in an existing conversation'),
+        continueTaskId: z.string().optional().describe('Optional previous reverse-dispatch taskId whose bound Gemini chatUrl should be continued'),
         title: z.string().optional().describe('Optional short title for tracking and callback notifications'),
         callerBot: z.string().optional().describe('Optional Orca bot name when callerType="orca" and callerSessionId is omitted'),
         callerLabel: z.string().optional().describe('Optional human-readable caller label')
@@ -168,6 +172,8 @@ export function registerGeminiWebClientTools(server, options = {}) {
       callerType = 'manual',
       callerSessionId = '',
       mode = 'new_chat',
+      chatUrl = '',
+      continueTaskId = '',
       title = '',
       callerBot = '',
       callerLabel = ''
@@ -184,6 +190,8 @@ export function registerGeminiWebClientTools(server, options = {}) {
           prompt,
           projectPath,
           mode,
+          chatUrl,
+          continueTaskId,
           title,
           caller
         });

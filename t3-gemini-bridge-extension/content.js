@@ -65,16 +65,27 @@
   const mentionPrefix = globalThis.T3MentionPrefix || null;
   const observerHelpers = globalThis.T3ContentObserverHelpers || null;
   const autoApproveCore = globalThis.T3AutoApproveCore || null;
+  const floatingPanelCore = globalThis.T3FloatingPanelCore || null;
+  const floatingPanelView = globalThis.T3FloatingPanelView || null;
   const routeQueue = globalThis.T3BridgeRouteQueue || null;
   const pendingConsumption = globalThis.T3PendingConsumption || null;
-  const OWN_UI_SELECTOR = '#t3-gemini-bridge-toast, #t3-auto-continue-bar, #t3-bridge-switch-bar, #t3-switch-countdown-bar, #t3-pending-indicator, #t3-quick-continue-group, #t3-quick-continue-btn, #t3-append-continue-btn, #t3-bridge-status-wrap, #t3-bridge-status-dot, #t3-bridge-status-tooltip';
-  const GEMINI_OWN_UI_IDS = new Set(['t3-bridge-switch-bar', 't3-switch-countdown-bar', 't3-pending-indicator', 't3-auto-continue-bar', 't3-quick-continue-group', 't3-quick-continue-btn', 't3-append-continue-btn', 't3-bridge-status-wrap', 't3-bridge-status-dot', 't3-bridge-status-tooltip']);
+  const OWN_UI_SELECTOR = '#t3-gemini-bridge-toast, #t3-auto-continue-bar, #t3-bridge-switch-bar, #t3-switch-countdown-bar, #t3-pending-indicator, #t3-quick-continue-group, #t3-quick-continue-btn, #t3-append-continue-btn, #t3-bridge-status-wrap, #t3-bridge-status-dot, #t3-bridge-status-tooltip, #t3-bridge-panel, #t3-bridge-panel-header, #t3-bridge-panel-toggle, #t3-bridge-panel-body, #t3-bridge-panel-actions, #t3-bridge-panel-metrics, #t3-bridge-panel-feed, #t3-bridge-panel-approve-toggle, #t3-bridge-panel-refresh';
+  const GEMINI_OWN_UI_IDS = new Set(['t3-bridge-switch-bar', 't3-switch-countdown-bar', 't3-pending-indicator', 't3-auto-continue-bar', 't3-quick-continue-group', 't3-quick-continue-btn', 't3-append-continue-btn', 't3-bridge-status-wrap', 't3-bridge-status-dot', 't3-bridge-status-tooltip', 't3-bridge-panel', 't3-bridge-panel-header', 't3-bridge-panel-toggle', 't3-bridge-panel-body', 't3-bridge-panel-actions', 't3-bridge-panel-metrics', 't3-bridge-panel-feed', 't3-bridge-panel-approve-toggle', 't3-bridge-panel-refresh']);
   const QUICK_CONTINUE_GROUP_ID = 't3-quick-continue-group';
   const QUICK_CONTINUE_BTN_ID = 't3-quick-continue-btn';
   const APPEND_CONTINUE_BTN_ID = 't3-append-continue-btn';
   const BRIDGE_STATUS_WRAP_ID = 't3-bridge-status-wrap';
   const BRIDGE_STATUS_DOT_ID = 't3-bridge-status-dot';
   const BRIDGE_STATUS_TOOLTIP_ID = 't3-bridge-status-tooltip';
+  const BRIDGE_PANEL_ID = 't3-bridge-panel';
+  const BRIDGE_PANEL_HEADER_ID = 't3-bridge-panel-header';
+  const BRIDGE_PANEL_TOGGLE_ID = 't3-bridge-panel-toggle';
+  const BRIDGE_PANEL_BODY_ID = 't3-bridge-panel-body';
+  const BRIDGE_PANEL_ACTIONS_ID = 't3-bridge-panel-actions';
+  const BRIDGE_PANEL_METRICS_ID = 't3-bridge-panel-metrics';
+  const BRIDGE_PANEL_FEED_ID = 't3-bridge-panel-feed';
+  const BRIDGE_PANEL_APPROVE_TOGGLE_ID = 't3-bridge-panel-approve-toggle';
+  const BRIDGE_PANEL_REFRESH_ID = 't3-bridge-panel-refresh';
 
   const processedEventIds = new Set();
   const queuedIds = new Set();
@@ -123,6 +134,7 @@
     ? observerHelpers.createAssistantTurnTracker()
     : null;
   let assistantMutationAt = 0;
+  let assistantMutationCheckTimer = null;
   let assistantStableTimer = null;
   let assistantSignature = '';
   let assistantCheckRunning = false;
@@ -158,10 +170,35 @@
   let lastFillDiag = null;
   let autoAppendChatAnchorEnabled = true;
   let autoApproveEnabled = true;
+  let bridgePanelVisible = true;
+  let bridgePanelCollapsed = false;
+  let bridgePanelPosition = null;
+  let bridgePanelFeedTab = 'all';
+  let bridgePanelEl = null;
+  let bridgePanelViewInstance = null;
+  let bridgePanelRefreshBtn = null;
+  let panelRefreshResetTimer = null;
+  let persistPanelTimer = null;
+  let pendingPanelSettingsPatch = null;
+  let themeObserver = null;
+  let colorSchemeMediaQuery = null;
+  let onColorSchemeChange = null;
+  const localPanelFeed = floatingPanelCore?.createLocalFeedBuffer
+    ? floatingPanelCore.createLocalFeedBuffer(12)
+    : null;
   let autoApproveScanTimer = null;
   const autoApproveCooldown = autoApproveCore?.createApproveCooldownTracker
     ? autoApproveCore.createApproveCooldownTracker(4000)
     : null;
+
+  function recordPanelFeedEvent(entry) {
+    if (!localPanelFeed || !entry) return;
+    localPanelFeed.push({
+      ts: now(),
+      ...entry
+    });
+    if (typeof renderBridgePanel === 'function') renderBridgePanel();
+  }
 
   function scanAndClickAutoApprove() {
     if (!autoApproveEnabled || !autoApproveCore) return false;
@@ -182,6 +219,13 @@
     try {
       candidate.element.click();
       showToast(`已自动同意授权：${candidate.label || '允许'}`, 1800);
+      recordPanelFeedEvent({
+        tag: '同意',
+        status: 'APPROVED',
+        title: `已自动点击「${candidate.label || '允许'}」`,
+        detail: candidate.kind === 'always_allow' ? '已自动选择始终允许' : '页面确认卡片自动放行',
+        tone: 'success'
+      });
       return true;
     } catch {
       return false;
@@ -215,7 +259,40 @@
       renderPendingIndicator();
     }
     if (changes.boundTabId || changes.boundTabUrl) {
+      if (changes.boundTabId && !changes.boundTabId.newValue) {
+        boundTabConfirmed = false;
+        boundTabUrl = '';
+        bridgeStatusSummary = {
+          ...bridgeStatusSummary,
+          bound: false,
+          boundTabId: null,
+          boundTabUrl: ''
+        };
+        renderPendingIndicator();
+        if (typeof renderBridgeStatusDot === 'function') renderBridgeStatusDot();
+      }
       refreshBoundStateFromStorage();
+    }
+    if (changes.mode) {
+      bridgeStatusSummary = { ...bridgeStatusSummary, mode: changes.mode.newValue || 'semi' };
+      if (typeof renderBridgePanel === 'function') renderBridgePanel();
+    }
+    if (changes.autoContinueEnabled) {
+      autoContinueConfig.enabled = changes.autoContinueEnabled.newValue !== false;
+      bridgeStatusSummary = { ...bridgeStatusSummary, autoContinueEnabled: autoContinueConfig.enabled };
+      if (typeof renderBridgePanel === 'function') renderBridgePanel();
+    }
+    if (changes.autoContinueStreak) {
+      const streak = Math.max(0, Number(changes.autoContinueStreak.newValue) || 0);
+      autoContinueConfig.streak = streak;
+      bridgeStatusSummary = { ...bridgeStatusSummary, autoContinueStreak: streak };
+      if (typeof renderBridgePanel === 'function') renderBridgePanel();
+    }
+    if (changes.autoContinueMaxStreak) {
+      const maxStreak = Math.min(2000, Math.max(1, Number(changes.autoContinueMaxStreak.newValue) || 2000));
+      autoContinueConfig.maxStreak = maxStreak;
+      bridgeStatusSummary = { ...bridgeStatusSummary, autoContinueMaxStreak: maxStreak };
+      if (typeof renderBridgePanel === 'function') renderBridgePanel();
     }
     if (changes.autoAppendChatAnchor) {
       autoAppendChatAnchorEnabled = changes.autoAppendChatAnchor.newValue !== false;
@@ -223,6 +300,23 @@
     if (changes.autoApproveEnabled) {
       autoApproveEnabled = changes.autoApproveEnabled.newValue !== false;
       if (autoApproveEnabled) scheduleAutoApproveScan(100);
+      if (typeof renderBridgePanel === 'function') renderBridgePanel();
+    }
+    if (changes.bridgePanelVisible) {
+      bridgePanelVisible = changes.bridgePanelVisible.newValue !== false;
+      if (typeof syncBridgePanelVisibility === 'function') syncBridgePanelVisibility();
+    }
+    if (changes.bridgePanelCollapsed) {
+      bridgePanelCollapsed = changes.bridgePanelCollapsed.newValue === true;
+      if (typeof renderBridgePanel === 'function') renderBridgePanel();
+    }
+    if (changes.bridgePanelPosition) {
+      bridgePanelPosition = changes.bridgePanelPosition.newValue || null;
+      if (typeof applyBridgePanelPosition === 'function') applyBridgePanelPosition();
+    }
+    if (changes.recentEvents) {
+      bridgeStatusSummary = { ...bridgeStatusSummary, recentEvents: changes.recentEvents.newValue || [] };
+      if (typeof renderBridgePanel === 'function') renderBridgePanel();
     }
   };
 
@@ -697,11 +791,42 @@
 
   function isOwnUiNode(node) {
     if (!node) return false;
+    if (node.host && node.host !== node) {
+      return isOwnUiNode(node.host);
+    }
     const el = node.nodeType === 1 ? node : node.parentElement;
-    if (!el) return false;
+    if (!el) {
+      const root = typeof node.getRootNode === 'function' ? node.getRootNode() : null;
+      if (root && root.host && root.host !== node) return isOwnUiNode(root.host);
+      return false;
+    }
     if (isAutoContinueBar(el)) return true;
     if (el.id && GEMINI_OWN_UI_IDS.has(el.id)) return true;
-    return Boolean(el.closest?.(OWN_UI_SELECTOR));
+    if (el.getAttribute?.('data-t3-own-ui') === '1') return true;
+    if (el.closest?.(OWN_UI_SELECTOR)) return true;
+    const root = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
+    if (root && root.host && root.host !== el) {
+      return isOwnUiNode(root.host);
+    }
+    return false;
+  }
+
+  function isOwnUiEvent(event) {
+    if (!event) return false;
+    if (typeof event.composedPath === 'function') {
+      try {
+        const path = event.composedPath();
+        if (Array.isArray(path)) {
+          for (const node of path) {
+            if (!node) continue;
+            if (node.id === BRIDGE_PANEL_ID || (node.id && GEMINI_OWN_UI_IDS.has(node.id))) return true;
+            if (node.getAttribute?.('data-t3-own-ui') === '1') return true;
+            if (node.host && isOwnUiNode(node.host)) return true;
+          }
+        }
+      } catch {}
+    }
+    return isOwnUiNode(event.target);
   }
 
   function recordUserActivity() {
@@ -712,9 +837,7 @@
   function recordRealUserActivity(event) {
     if (!event || !event.isTrusted) return;
     if (autoContinueProgrammaticSend || processing) return;
-    const target = event.target;
-    const el = target && target.nodeType === 1 ? target : target?.parentElement;
-    if (el && el.closest?.(OWN_UI_SELECTOR)) return;
+    if (isOwnUiEvent(event)) return;
     recordUserActivity();
     const stamp = now();
     if (stamp - lastUserHintSentAt >= 1200) {
@@ -923,7 +1046,9 @@
         } catch {}
       }
       boundTabConfirmed = ok;
+      bridgeStatusSummary = { ...bridgeStatusSummary, bound: ok };
       renderPendingIndicator();
+      if (typeof renderBridgeStatusDot === 'function') renderBridgeStatusDot();
     } catch {}
   }
 
@@ -1329,11 +1454,36 @@
     return turn || node;
   }
 
+  function isExtensionContextInvalidated() {
+    try {
+      return typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.id;
+    } catch {
+      return true;
+    }
+  }
+
+  function cleanupIfContextInvalidated() {
+    if (!isExtensionContextInvalidated()) return false;
+    try {
+      window.__t3GeminiBridgeCleanup?.();
+    } catch {}
+    return true;
+  }
+
+  function getLightweightAssistantNodeSignature(node) {
+    if (!node) return '';
+    const raw = String(node.textContent || '');
+    const len = raw.length;
+    const head = raw.slice(0, 64);
+    const tail = len > 64 ? raw.slice(-64) : '';
+    return `${getAssistantNodeKey(node)}:${len}:${head}:${tail}`;
+  }
+
   function createAssistantCollectionSignature() {
     const nodes = collectAssistantMessageNodes();
-    return nodes
-      .map((node) => `${getAssistantNodeKey(node)}:${createAssistantFingerprint(getAssistantMessageText(node))}`)
-      .join('|');
+    if (nodes.length === 0) return '0';
+    const latest = nodes[nodes.length - 1];
+    return `${nodes.length}|${getLightweightAssistantNodeSignature(latest)}`;
   }
 
   function createAssistantObserverSignature() {
@@ -2163,6 +2313,7 @@
     bridgeStatusDot.setAttribute('aria-label', view.ariaLabel);
     bridgeStatusDot.title = view.ariaLabel;
     bridgeStatusTooltip.textContent = `${view.sseLine}\n${view.chatLine}\n${view.taskLine}\n${view.reverseLine}`;
+    if (typeof renderBridgePanel === 'function') renderBridgePanel();
   }
 
   function refreshBridgeStatusFromBackground() {
@@ -2221,7 +2372,40 @@
       core.setAttribute('data-t3-status-core', '1');
       core.style.cssText = 'width:8px;height:8px;border-radius:999px;display:block;background:#ef4444';
       dotBtn.appendChild(core);
+      const positionTooltip = () => {
+        if (!bridgeStatusTooltip || !bridgeStatusDot) return;
+        const panelHost = typeof bridgePanelEl !== 'undefined' ? bridgePanelEl : null;
+        const panelShown = typeof bridgePanelVisible === 'undefined' || bridgePanelVisible !== false;
+        const docked = Boolean(panelHost && panelHost.isConnected && panelShown && bridgeStatusWrap?.parentElement === panelHost);
+        if (!docked) {
+          bridgeStatusTooltip.style.top = 'auto';
+          bridgeStatusTooltip.style.bottom = 'calc(100% + 8px)';
+          bridgeStatusTooltip.style.left = 'auto';
+          bridgeStatusTooltip.style.right = '0';
+          return;
+        }
+        const rect = bridgeStatusDot.getBoundingClientRect?.();
+        const vh = (typeof window !== 'undefined' && window.innerHeight) || 800;
+        const vw = (typeof window !== 'undefined' && window.innerWidth) || 1280;
+        const nearBottom = rect && (vh - rect.bottom < 130);
+        const nearRight = rect && (vw - rect.left < 240);
+        if (nearBottom) {
+          bridgeStatusTooltip.style.top = 'auto';
+          bridgeStatusTooltip.style.bottom = 'calc(100% + 8px)';
+        } else {
+          bridgeStatusTooltip.style.bottom = 'auto';
+          bridgeStatusTooltip.style.top = 'calc(100% + 8px)';
+        }
+        if (nearRight) {
+          bridgeStatusTooltip.style.left = 'auto';
+          bridgeStatusTooltip.style.right = '0';
+        } else {
+          bridgeStatusTooltip.style.right = 'auto';
+          bridgeStatusTooltip.style.left = '0';
+        }
+      };
       const showTip = () => {
+        positionTooltip();
         if (bridgeStatusTooltip) bridgeStatusTooltip.style.display = 'block';
         refreshBridgeStatusFromBackground();
       };
@@ -2294,6 +2478,336 @@
     bridgeStatusWrap = null;
     bridgeStatusDot = null;
     bridgeStatusTooltip = null;
+  }
+
+  function flushPendingPanelSettings() {
+    if (persistPanelTimer) {
+      clearTimeout(persistPanelTimer);
+      persistPanelTimer = null;
+    }
+    if (!pendingPanelSettingsPatch) return;
+    const patch = pendingPanelSettingsPatch;
+    pendingPanelSettingsPatch = null;
+    try {
+      chrome.storage?.local?.set?.(patch).catch?.(() => {});
+    } catch {}
+  }
+
+  function persistPanelSetting(patch, { debounceMs = 0 } = {}) {
+    if (!patch || typeof patch !== 'object') return;
+    if (debounceMs > 0) {
+      pendingPanelSettingsPatch = { ...(pendingPanelSettingsPatch || {}), ...patch };
+      if (persistPanelTimer) clearTimeout(persistPanelTimer);
+      persistPanelTimer = setTimeout(() => {
+        flushPendingPanelSettings();
+      }, debounceMs);
+      return;
+    }
+    if (pendingPanelSettingsPatch) {
+      patch = { ...pendingPanelSettingsPatch, ...patch };
+      pendingPanelSettingsPatch = null;
+      if (persistPanelTimer) {
+        clearTimeout(persistPanelTimer);
+        persistPanelTimer = null;
+      }
+    }
+    try {
+      chrome.storage?.local?.set?.(patch).catch?.(() => {});
+    } catch {}
+  }
+
+  function removeBridgePanel() {
+    flushPendingPanelSettings();
+    if (panelRefreshResetTimer) {
+      clearTimeout(panelRefreshResetTimer);
+      panelRefreshResetTimer = null;
+    }
+    if (bridgePanelViewInstance) {
+      try { bridgePanelViewInstance.destroy(); } catch {}
+      bridgePanelViewInstance = null;
+    }
+    try {
+      if (typeof document.querySelectorAll === 'function') {
+        for (const node of Array.from(document.querySelectorAll(`#${BRIDGE_PANEL_ID}`) || [])) {
+          node?.remove?.();
+        }
+      }
+    } catch {}
+    if (bridgePanelEl) {
+      try { bridgePanelEl.remove?.(); } catch {}
+    }
+    bridgePanelEl = null;
+    bridgePanelRefreshBtn = null;
+  }
+
+  function applyBridgePanelPosition() {
+    if (!bridgePanelEl || !floatingPanelCore) return;
+    if (bridgePanelVisible === false) return;
+    if (bridgePanelPosition && typeof bridgePanelPosition.left === 'number' && typeof bridgePanelPosition.top === 'number') {
+      const rect = bridgePanelEl.getBoundingClientRect?.() || { width: 0, height: 40 };
+      const targetWidth = bridgePanelCollapsed
+        ? Math.max(196, Math.min(260, rect.width || 196))
+        : Math.max(304, rect.width || 304);
+      const targetHeight = bridgePanelCollapsed
+        ? Math.max(36, rect.height || 38)
+        : Math.max(220, rect.height || 320);
+      const clamped = floatingPanelCore.clampPanelPosition(
+        bridgePanelPosition.left,
+        bridgePanelPosition.top,
+        targetWidth,
+        targetHeight,
+        window.innerWidth || 1280,
+        window.innerHeight || 800
+      );
+      bridgePanelEl.style.left = `${clamped.left}px`;
+      bridgePanelEl.style.top = `${clamped.top}px`;
+      bridgePanelEl.style.right = 'auto';
+      bridgePanelEl.style.bottom = 'auto';
+    } else {
+      bridgePanelEl.style.left = 'auto';
+      bridgePanelEl.style.right = `${floatingPanelCore.DEFAULT_PANEL_RIGHT ?? 16}px`;
+      bridgePanelEl.style.top = `${floatingPanelCore.DEFAULT_PANEL_TOP ?? 84}px`;
+      bridgePanelEl.style.bottom = 'auto';
+    }
+  }
+
+  function undockPanelChildrenToCorner() {
+    const body = document.body || document.documentElement;
+    if (quickContinueGroup) {
+      quickContinueGroup.removeAttribute?.('slot');
+      quickContinueGroup.style.position = 'fixed';
+      quickContinueGroup.style.right = '16px';
+      quickContinueGroup.style.bottom = '16px';
+      quickContinueGroup.style.top = 'auto';
+      quickContinueGroup.style.zIndex = '2147483645';
+      if (body && quickContinueGroup.parentElement !== body) {
+        body.appendChild?.(quickContinueGroup);
+      }
+      if (bridgeStatusWrap) {
+        bridgeStatusWrap.removeAttribute?.('slot');
+        if (bridgeStatusWrap.parentElement !== quickContinueGroup) {
+          if (typeof quickContinueGroup.insertBefore === 'function' && quickContinueGroup.firstChild) {
+            quickContinueGroup.insertBefore(bridgeStatusWrap, quickContinueGroup.firstChild);
+          } else {
+            quickContinueGroup.appendChild?.(bridgeStatusWrap);
+          }
+        }
+      }
+    }
+    if (bridgeStatusTooltip) {
+      bridgeStatusTooltip.style.top = 'auto';
+      bridgeStatusTooltip.style.bottom = 'calc(100% + 8px)';
+      bridgeStatusTooltip.style.left = 'auto';
+      bridgeStatusTooltip.style.right = '0';
+    }
+    layoutCornerOverlays();
+  }
+
+  function syncBridgePanelVisibility() {
+    if (!floatingPanelCore) return;
+    if (bridgePanelVisible === false) {
+      if (bridgePanelEl) bridgePanelEl.style.display = 'none';
+      undockPanelChildrenToCorner();
+      return;
+    }
+    if (quickContinueGroup && typeof ensureBridgePanel === 'function') {
+      ensureBridgePanel(quickContinueGroup);
+    } else if (typeof renderBridgePanel === 'function') {
+      renderBridgePanel();
+    }
+  }
+
+  function renderBridgePanel() {
+    if (!bridgePanelViewInstance || !bridgePanelEl || !floatingPanelCore) return;
+    const dark = isDarkTheme();
+    const view = formatBridgeStatusView(bridgeStatusSummary, typeof location !== 'undefined' ? location.href : '');
+    const channel = floatingPanelCore.describeSseChannelState
+      ? floatingPanelCore.describeSseChannelState(bridgeStatusSummary?.sseStatus)
+      : {
+          state: view.state || 'disconnected',
+          label: view.state === 'connected' ? '已连接' : (view.state === 'reconnecting' ? '重连中' : (view.state === 'connecting' ? '连接中' : '未连接')),
+          tone: view.state === 'connected' ? 'success' : (view.state === 'disconnected' ? 'error' : 'warn'),
+          message: String(bridgeStatusSummary?.sseStatus?.message || '').trim()
+        };
+    const collapsed = bridgePanelCollapsed === true;
+    const badgeText = floatingPanelCore.summarizePanelHeaderBadge({
+      sseStatus: bridgeStatusSummary?.sseStatus,
+      runningTasksCount: view.runningCount,
+      pendingCount: view.pendingCount
+    });
+    const modeLabel = bridgeStatusSummary?.mode === 'full' ? '全自动' : '半自动';
+    const shortChat = view.chatId ? view.chatId.slice(0, 8) : '未进入';
+    const streak = Number(bridgeStatusSummary?.autoContinueStreak ?? autoContinueConfig.streak) || 0;
+    const maxStreak = Number(bridgeStatusSummary?.autoContinueMaxStreak ?? autoContinueConfig.maxStreak) || 2000;
+    const categorized = collapsed
+      ? null
+      : floatingPanelCore.buildCategorizedFeeds({
+          summary: bridgeStatusSummary,
+          localItems: localPanelFeed ? localPanelFeed.list() : [],
+          remoteEvents: Array.isArray(bridgeStatusSummary?.recentEvents) ? bridgeStatusSummary.recentEvents : [],
+          pendingCallbacks,
+          limitPerCategory: bridgePanelFeedTab === 'all' ? 4 : 8
+        });
+
+    const renderResult = bridgePanelViewInstance.render({
+      visible: bridgePanelVisible !== false,
+      collapsed,
+      dark,
+      autoApproveEnabled,
+      channel,
+      sseStatus: bridgeStatusSummary?.sseStatus,
+      badgeText,
+      modeLabel,
+      shortChat,
+      bound: view.bound,
+      runningCount: view.runningCount,
+      geminiWebRunning: view.geminiWebRunning,
+      geminiWebQueued: view.geminiWebQueued,
+      pendingCount: view.pendingCount,
+      streak,
+      maxStreak,
+      feedTab: bridgePanelFeedTab,
+      categorized
+    });
+
+    if (renderResult?.layoutChanged || (renderResult?.feedUpdated && bridgePanelPosition)) {
+      applyBridgePanelPosition();
+    }
+  }
+
+  function ensureBridgePanel(group) {
+    if (!floatingPanelCore || !floatingPanelView || !group) return null;
+    if (bridgePanelVisible === false) {
+      if (bridgePanelEl) bridgePanelEl.style.display = 'none';
+      undockPanelChildrenToCorner();
+      return null;
+    }
+
+    const existingHost = (typeof document.getElementById === 'function' ? document.getElementById(BRIDGE_PANEL_ID) : null)
+      || (bridgePanelEl && bridgePanelEl.isConnected ? bridgePanelEl : null);
+    if (!existingHost || !bridgePanelViewInstance || bridgePanelViewInstance.host !== existingHost) {
+      if (bridgePanelViewInstance) {
+        try { bridgePanelViewInstance.destroy(); } catch {}
+        bridgePanelViewInstance = null;
+      }
+      if (existingHost) {
+        try { existingHost.remove?.(); } catch {}
+      }
+      bridgePanelViewInstance = floatingPanelView.createFloatingPanelView({
+        doc: document,
+        win: window,
+        core: floatingPanelCore,
+        ids: {
+          panelId: BRIDGE_PANEL_ID,
+          headerId: BRIDGE_PANEL_HEADER_ID,
+          toggleId: BRIDGE_PANEL_TOGGLE_ID,
+          bodyId: BRIDGE_PANEL_BODY_ID,
+          actionsId: BRIDGE_PANEL_ACTIONS_ID,
+          metricsId: BRIDGE_PANEL_METRICS_ID,
+          feedId: BRIDGE_PANEL_FEED_ID,
+          approveToggleId: BRIDGE_PANEL_APPROVE_TOGGLE_ID,
+          refreshId: BRIDGE_PANEL_REFRESH_ID
+        },
+        handlers: {
+          onToggleCollapse: () => {
+            bridgePanelCollapsed = !bridgePanelCollapsed;
+            persistPanelSetting({ bridgePanelCollapsed }, { debounceMs: 80 });
+            renderBridgePanel();
+          },
+          onResetPosition: () => {
+            bridgePanelPosition = null;
+            persistPanelSetting({ bridgePanelPosition: null });
+            applyBridgePanelPosition();
+          },
+          onDragMove: (pos) => {
+            bridgePanelPosition = pos;
+          },
+          onDragEnd: (pos) => {
+            bridgePanelPosition = pos;
+            persistPanelSetting({ bridgePanelPosition }, { debounceMs: 120 });
+          },
+          onToggleApprove: () => {
+            autoApproveEnabled = !autoApproveEnabled;
+            persistPanelSetting({ autoApproveEnabled }, { debounceMs: 80 });
+            if (autoApproveEnabled) scheduleAutoApproveScan(100);
+            renderBridgePanel();
+          },
+          onRefresh: (btn) => {
+            if (btn) btn.textContent = '…';
+            refreshBridgeStatusFromBackground();
+            fetchPendingCallbacksFromBackground();
+            if (panelRefreshResetTimer) clearTimeout(panelRefreshResetTimer);
+            panelRefreshResetTimer = setTimeout(() => {
+              panelRefreshResetTimer = null;
+              if (bridgePanelRefreshBtn === btn && btn) btn.textContent = '↻';
+            }, 450);
+          },
+          onSelectFeedTab: (tabId) => {
+            bridgePanelFeedTab = tabId;
+            renderBridgePanel();
+          }
+        }
+      });
+      if (!bridgePanelViewInstance) return null;
+      bridgePanelEl = bridgePanelViewInstance.host;
+      bridgePanelRefreshBtn = bridgePanelViewInstance.refreshBtn;
+      (document.body || document.documentElement)?.appendChild?.(bridgePanelEl);
+    }
+
+    bridgePanelViewInstance.dockStatusDot(bridgeStatusWrap);
+    bridgePanelViewInstance.dockQuickActions(group);
+    renderBridgePanel();
+    applyBridgePanelPosition();
+    return bridgePanelEl;
+  }
+
+  function startThemeObserver() {
+    if (themeObserver) return;
+    const handleThemeUpdate = () => {
+      if (quickContinueBtn) applyQuickContinueButtonTheme(quickContinueBtn);
+      if (appendContinueBtn) applyQuickContinueButtonTheme(appendContinueBtn);
+      if (typeof renderBridgeStatusDot === 'function') renderBridgeStatusDot();
+      else if (typeof renderBridgePanel === 'function') renderBridgePanel();
+    };
+    try {
+      if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+        colorSchemeMediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+        onColorSchemeChange = handleThemeUpdate;
+        if (typeof colorSchemeMediaQuery?.addEventListener === 'function') {
+          colorSchemeMediaQuery.addEventListener('change', onColorSchemeChange);
+        } else if (typeof colorSchemeMediaQuery?.addListener === 'function') {
+          colorSchemeMediaQuery.addListener(onColorSchemeChange);
+        }
+      }
+    } catch {}
+    try {
+      if (typeof MutationObserver === 'function') {
+        themeObserver = new MutationObserver(handleThemeUpdate);
+        const opts = { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] };
+        if (document.documentElement) themeObserver.observe(document.documentElement, opts);
+        if (document.body) themeObserver.observe(document.body, opts);
+      }
+    } catch {
+      themeObserver = null;
+    }
+  }
+
+  function stopThemeObserver() {
+    if (themeObserver) {
+      try { themeObserver.disconnect(); } catch {}
+      themeObserver = null;
+    }
+    if (colorSchemeMediaQuery && onColorSchemeChange) {
+      try {
+        if (typeof colorSchemeMediaQuery.removeEventListener === 'function') {
+          colorSchemeMediaQuery.removeEventListener('change', onColorSchemeChange);
+        } else if (typeof colorSchemeMediaQuery.removeListener === 'function') {
+          colorSchemeMediaQuery.removeListener(onColorSchemeChange);
+        }
+      } catch {}
+    }
+    colorSchemeMediaQuery = null;
+    onColorSchemeChange = null;
   }
 
   function ensureQuickContinueButton() {
@@ -2370,11 +2884,17 @@
     if (typeof ensureBridgeStatusDot === 'function') {
       ensureBridgeStatusDot(group);
     }
+    if (typeof ensureBridgePanel === 'function' && floatingPanelCore) {
+      ensureBridgePanel(group);
+    }
     layoutCornerOverlays();
     return quickBtn;
   }
 
   function removeQuickContinueButton() {
+    if (typeof removeBridgePanel === 'function') {
+      removeBridgePanel();
+    }
     if (typeof removeBridgeStatusDot === 'function') {
       removeBridgeStatusDot();
     }
@@ -2416,7 +2936,12 @@
       || quickContinueGroup
       || (typeof document.getElementById === 'function' ? document.getElementById(QUICK_CONTINUE_BTN_ID) : null)
       || quickContinueBtn;
-    if (quickHost && quickHost.isConnected) {
+    const quickDockedInPanel = Boolean(
+      quickHost
+      && typeof quickHost.closest === 'function'
+      && quickHost.closest(`#${BRIDGE_PANEL_ID}`)
+    );
+    if (quickHost && quickHost.isConnected && !quickDockedInPanel) {
       let quickBottom = cursorBottom;
       try {
         const inputEl = findInput();
@@ -2475,7 +3000,9 @@
       element.id === QUICK_CONTINUE_GROUP_ID
       || element.id === QUICK_CONTINUE_BTN_ID
       || element.id === APPEND_CONTINUE_BTN_ID
+      || element.id === BRIDGE_PANEL_ID
       || element.closest?.(`#${QUICK_CONTINUE_GROUP_ID}`)
+      || element.closest?.(`#${BRIDGE_PANEL_ID}`)
     )) {
       return;
     }
@@ -2813,8 +3340,17 @@
       const selection = collectAssistantMessageSelection();
       lastMatchedSelector = selection.selector || '';
       const nodes = selection.nodes;
-      const messages = nodes.map((node) => getAssistantMessageText(node)).filter(Boolean);
-      if (messages.length === 0) {
+      let latest = '';
+      let latestNode = null;
+      for (let i = nodes.length - 1; i >= 0; i -= 1) {
+        const text = getAssistantMessageText(nodes[i]);
+        if (text) {
+          latest = text;
+          latestNode = nodes[i];
+          break;
+        }
+      }
+      if (!latest || !latestNode) {
         lastAssistantTailText = '';
         lastAssistantFingerprint = '';
         await reportAutoContinueStatus('no-assistant-node', '未找到助手消息节点', {
@@ -2823,8 +3359,6 @@
         });
         return;
       }
-      const latest = messages[messages.length - 1];
-      const latestNode = nodes[nodes.length - 1];
       lastAssistantTailText = latest;
       const fingerprint = createAssistantFingerprint(latest);
       const lastUserNode = findLastUserMessageNode();
@@ -2944,6 +3478,7 @@
     }).catch(() => {});
     onAutoContinueActivity();
     autoContinuePollTimer = setInterval(() => {
+      if (cleanupIfContextInvalidated()) return;
       if (!assistantBaselineReady) captureAutoContinueBaseline();
       const signature = createAssistantObserverSignature();
       if (signature && signature !== assistantSignature) {
@@ -3464,7 +3999,9 @@
     ).trim();
     const isTargetAllowed = () => (
       isReverseDispatch
-        ? (typeof location === 'undefined' || !location.hostname || location.hostname === 'gemini.google.com')
+        ? (targetChatUrl
+            ? isCurrentChatTarget(targetChatUrl)
+            : (typeof location === 'undefined' || !location.hostname || location.hostname === 'gemini.google.com'))
         : (isQuickContinue
             ? (!targetChatUrl || isCurrentChatTarget(targetChatUrl))
             : isExpectedConversationMatched(targetChatUrl, expectedConversationId))
@@ -4033,6 +4570,19 @@
     }, 180);
   }
 
+  function scheduleAssistantMutationCheck(delayMs = 300) {
+    if (assistantMutationCheckTimer) return;
+    assistantMutationCheckTimer = setTimeout(() => {
+      assistantMutationCheckTimer = null;
+      if (cleanupIfContextInvalidated()) return;
+      if (!assistantBaselineReady || processing) return;
+      const signature = createAssistantObserverSignature();
+      if (signature && signature !== assistantSignature) {
+        scheduleStableAssistantCheck();
+      }
+    }, Math.max(120, Number(delayMs) || 300));
+  }
+
   function startObserver() {
     if (observer) return;
     const target = document.body || document.documentElement;
@@ -4042,18 +4592,37 @@
     }
     try {
       observer = new MutationObserver((mutations) => {
-        if (!quickContinueGroup || !quickContinueGroup.isConnected || !quickContinueBtn || !quickContinueBtn.isConnected || !appendContinueBtn || !appendContinueBtn.isConnected) {
+        if (cleanupIfContextInvalidated()) return;
+        const panelDetached = bridgePanelVisible !== false && Boolean(floatingPanelCore && floatingPanelView) && (!bridgePanelEl || !bridgePanelEl.isConnected);
+        if (!quickContinueGroup || !quickContinueGroup.isConnected || !quickContinueBtn || !quickContinueBtn.isConnected || !appendContinueBtn || !appendContinueBtn.isConnected || panelDetached) {
           ensureQuickContinueButton();
         }
         reportLocationIfChanged();
+        const hasNonOwnMutation = mutations.some((mutation) => {
+          const mTarget = mutation.target;
+          if (isOwnUiNode(mTarget)) return false;
+          if (mTarget instanceof Element) {
+            if (mTarget.closest(OWN_UI_SELECTOR)) return false;
+            const added = Array.from(mutation.addedNodes || []);
+            const onlyOwnUi = added.length > 0 && added.every((node) => (
+              node.nodeType === Node.ELEMENT_NODE
+              && (GEMINI_OWN_UI_IDS.has(node.id) || node.id === 't3-gemini-bridge-toast' || node.matches?.(OWN_UI_SELECTOR))
+            ));
+            if (onlyOwnUi) return false;
+          }
+          if (mTarget instanceof Node && mTarget.parentElement?.closest?.(OWN_UI_SELECTOR)) return false;
+          return true;
+        });
+        if (!hasNonOwnMutation) return;
+
         onDomActivity();
-        if (autoApproveEnabled) scheduleAutoApproveScan(220);
+        if (autoApproveEnabled) scheduleAutoApproveScan(280);
         if (assistantBaselineReady && !processing) {
           const relevant = mutations.some((mutation) => {
-            const target = mutation.target;
-            if (isOwnUiNode(target)) return false;
-            if (target instanceof Element) {
-              if (target.closest(`rich-textarea, [contenteditable="true"], input, textarea, ${OWN_UI_SELECTOR}`)) return false;
+            const mTarget = mutation.target;
+            if (isOwnUiNode(mTarget)) return false;
+            if (mTarget instanceof Element) {
+              if (mTarget.closest(`rich-textarea, [contenteditable="true"], input, textarea, ${OWN_UI_SELECTOR}`)) return false;
               const added = Array.from(mutation.addedNodes || []);
               const onlyOwnUi = added.length > 0 && added.every((node) => (
                 node.nodeType === Node.ELEMENT_NODE
@@ -4061,18 +4630,17 @@
               ));
               if (onlyOwnUi) return false;
             }
-            if (target instanceof Node && target.parentElement?.closest?.(`rich-textarea, [contenteditable="true"], input, textarea, ${OWN_UI_SELECTOR}`)) return false;
+            if (mTarget instanceof Node && mTarget.parentElement?.closest?.(`rich-textarea, [contenteditable="true"], input, textarea, ${OWN_UI_SELECTOR}`)) return false;
             return true;
           });
           if (relevant) {
-            const signature = createAssistantObserverSignature();
-            if (signature && signature !== assistantSignature) scheduleStableAssistantCheck();
+            scheduleAssistantMutationCheck(300);
           }
         }
         if (autoContinuePending && mutations.some((m) => {
-          const target = m.target;
-          if (isOwnUiNode(target)) return false;
-          if (target instanceof Element && (target.closest('rich-textarea') || isOwnUiNode(target))) return false;
+          const mTarget = m.target;
+          if (isOwnUiNode(mTarget)) return false;
+          if (mTarget instanceof Element && (mTarget.closest('rich-textarea') || isOwnUiNode(mTarget))) return false;
           return true;
         })) {
           if (getInputPendingText().length > 0) cancelAutoContinue('输入框已有用户输入');
@@ -4101,6 +4669,8 @@
       reportLocationIfChanged();
       reportSessionHint(true);
       refreshBoundStateFromStorage();
+      refreshBridgeStatusFromBackground();
+      fetchPendingCallbacksFromBackground();
       onDomActivity();
       onAutoContinueActivity();
     }
@@ -4110,6 +4680,8 @@
     reportLocationIfChanged();
     reportSessionHint(true);
     refreshBoundStateFromStorage();
+    refreshBridgeStatusFromBackground();
+    fetchPendingCallbacksFromBackground();
     onDomActivity();
     onAutoContinueActivity();
   }
@@ -4121,6 +4693,12 @@
   function onSpaNavigation() {
     ensureQuickContinueButton();
     reportLocationIfChanged();
+    if (activeReverseDispatchTask) {
+      const currentChatId = extractCurrentChatIdFromUrl(typeof location !== 'undefined' ? location.href : '');
+      if (activeReverseDispatchTask.boundChatId && currentChatId !== activeReverseDispatchTask.boundChatId) {
+        stopReverseDispatchDomWatcher();
+      }
+    }
     if (pendingNewChatSubmit && Date.now() <= pendingNewChatSubmit.expiresAt) {
       const normalized = normalizeTargetChatUrl(location.href);
       if (normalized) {
@@ -4243,8 +4821,14 @@
     if (!cleanTaskId) return;
     const STABLE_MS = 5000;
     const GRACE_MS = 3000;
+    const initialChatId = String(
+      baseline.expectedChatId
+      || extractCurrentChatIdFromUrl(typeof location !== 'undefined' ? location.href : '')
+      || ''
+    ).trim();
     activeReverseDispatchTask = {
       taskId: cleanTaskId,
+      boundChatId: initialChatId,
       baselineCount: Number(baseline.count) || 0,
       baselineText: String(baseline.latestText || '').trim(),
       sawActivity: false,
@@ -4256,6 +4840,14 @@
     reverseDispatchWatcherTimer = setInterval(() => {
       const state = activeReverseDispatchTask;
       if (!state) {
+        stopReverseDispatchDomWatcher();
+        return;
+      }
+      const currentChatId = extractCurrentChatIdFromUrl(typeof location !== 'undefined' ? location.href : '');
+      if (!state.boundChatId && currentChatId) {
+        state.boundChatId = currentChatId;
+      } else if (state.boundChatId && currentChatId !== state.boundChatId) {
+        // Tab switched to another chat or back to /app; abort fallback watcher to prevent cross-talk.
         stopReverseDispatchDomWatcher();
         return;
       }
@@ -4314,20 +4906,105 @@
     }, 1000);
   }
 
+  function findGeminiTaskModeToggle() {
+    const TASK_LABEL_RE = /^(?:任务|任务模式|tasks?|task\s+mode)$/i;
+    const CHAT_LABEL_RE = /^(?:对话|聊天|chat|conversation)$/i;
+    let candidates;
+    try {
+      candidates = Array.from(document.querySelectorAll('button, [role="button"], [role="tab"], [role="radio"]'));
+    } catch {
+      return null;
+    }
+    let fallbackMatch = null;
+    for (const el of candidates) {
+      if (!el || isOwnUiNode(el)) continue;
+      if (typeof el.closest === 'function' && el.closest('header, nav, aside, rich-textarea, [contenteditable="true"]')) continue;
+      if (!isVisible(el)) continue;
+      if (el.disabled || el.getAttribute?.('aria-disabled') === 'true') continue;
+      const text = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+      const aria = String(el.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim();
+      if (!TASK_LABEL_RE.test(text) && !TASK_LABEL_RE.test(aria)) continue;
+
+      // Prefer a "任务" toggle paired next to "对话" / "Chat"
+      let container = el.parentElement || null;
+      let hasChatSibling = false;
+      for (let depth = 0; depth < 3 && container && !hasChatSibling; depth += 1) {
+        if (typeof container.querySelectorAll === 'function') {
+          const sibs = Array.from(container.querySelectorAll('button, [role="button"], [role="tab"], [role="radio"]'));
+          if (sibs.length >= 2 && sibs.length <= 6) {
+            hasChatSibling = sibs.some((s) => {
+              if (s === el) return false;
+              const st = String(s.textContent || '').replace(/\s+/g, ' ').trim();
+              const sa = String(s.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim();
+              return CHAT_LABEL_RE.test(st) || CHAT_LABEL_RE.test(sa);
+            });
+          }
+        }
+        container = container.parentElement || null;
+      }
+      if (hasChatSibling) return el;
+      if (!fallbackMatch) fallbackMatch = el;
+    }
+    return fallbackMatch;
+  }
+
+  async function ensureGeminiTaskMode(maxWaitMs = 2400) {
+    const deadline = now() + Math.max(400, Number(maxWaitMs) || 2400);
+    while (now() <= deadline) {
+      const btn = findGeminiTaskModeToggle();
+      if (btn) {
+        const alreadyActive = btn.getAttribute?.('aria-pressed') === 'true'
+          || btn.getAttribute?.('aria-selected') === 'true'
+          || btn.getAttribute?.('aria-checked') === 'true';
+        if (!alreadyActive) {
+          try {
+            btn.click();
+            recordPanelFeedEvent({
+              category: 'client',
+              tag: '模式',
+              status: 'TASK_MODE',
+              title: '已自动切换至「任务」模式',
+              detail: '反向派单默认以任务模式执行',
+              tone: 'info'
+            });
+            await sleep(280);
+          } catch {}
+        }
+        return { switched: !alreadyActive, found: true };
+      }
+      await sleep(160);
+    }
+    return { switched: false, found: false };
+  }
+
   onMessageListener = (message, sender, sendResponse) => {
     if (!sender || sender.id !== chrome.runtime.id || !message || typeof message !== 'object') return false;
 
     if (message.type === 't3-gemini-reverse-dispatch') {
       const taskId = String(message.taskId || '').trim();
       const wrappedPrompt = String(message.wrappedPrompt || '').trim();
+      const targetChatUrl = normalizeTargetChatUrl(message.targetChatUrl || '');
       if (!taskId || !wrappedPrompt) {
         sendResponse({ ok: false, action: 'invalid', reason: '缺少 taskId 或 wrappedPrompt' });
+        return false;
+      }
+      if (targetChatUrl && !isCurrentChatTarget(targetChatUrl)) {
+        sendResponse({
+          ok: false,
+          taskId,
+          action: 'url_mismatch',
+          errorCode: 'url_mismatch',
+          reason: '当前标签页会话与目标续接会话不一致，已拒绝发送',
+          retryable: false,
+          url: location.href
+        });
         return false;
       }
       const existingMessages = collectAssistantMessages();
       const baseline = {
         count: existingMessages.length,
-        latestText: existingMessages[existingMessages.length - 1] || ''
+        latestText: existingMessages[existingMessages.length - 1] || '',
+        expectedChatId: targetChatUrl ? extractCurrentChatIdFromUrl(targetChatUrl) : ''
       };
       const item = {
         callbackId: `reverse-${taskId}`,
@@ -4336,20 +5013,22 @@
         autoSendAllowed: true,
         manual: false,
         reverseDispatch: true,
-        targetChatUrl: '',
+        targetChatUrl,
         event: { eventId: `reverse-${taskId}`, taskId }
       };
-      processItem(item)
-        .then((result) => {
-          if (result?.ok && result.action === 'sent') {
-            startReverseDispatchDomWatcher(taskId, baseline);
-          }
-          sendResponse({
-            ...result,
-            taskId,
-            url: location.href
-          });
-        })
+      (async () => {
+        await ensureGeminiTaskMode(targetChatUrl ? 500 : 2400);
+        const result = await processItem(item);
+        if (result?.ok && result.action === 'sent') {
+          startReverseDispatchDomWatcher(taskId, baseline);
+        }
+        return {
+          ...result,
+          taskId,
+          url: location.href
+        };
+      })()
+        .then((res) => sendResponse(res))
         .catch((err) => sendResponse({ ok: false, taskId, reason: err?.message || String(err) }));
       return true;
     }
@@ -4462,6 +5141,18 @@
     if (message.type === 't3-bridge-status-update') {
       if (message.summary && typeof message.summary === 'object') {
         bridgeStatusSummary = { ...bridgeStatusSummary, ...message.summary };
+        if (typeof message.summary.bound === 'boolean') {
+          const prevBound = boundTabConfirmed;
+          boundTabConfirmed = message.summary.bound;
+          if (!boundTabConfirmed) {
+            boundTabUrl = '';
+            if (prevBound) renderPendingIndicator();
+          }
+        }
+        if (typeof message.summary.bridgePanelVisible === 'boolean' && message.summary.bridgePanelVisible !== bridgePanelVisible) {
+          bridgePanelVisible = message.summary.bridgePanelVisible;
+          syncBridgePanelVisibility();
+        }
         renderBridgeStatusDot();
       }
       sendResponse({ ok: true });
@@ -4542,8 +5233,10 @@
 
     if (message.type === 't3-auto-continue-reset') {
       autoContinueConfig.streak = 0;
+      bridgeStatusSummary = { ...bridgeStatusSummary, autoContinueStreak: 0 };
       autoContinueLastFingerprint = '';
       captureAutoContinueBaseline();
+      if (typeof renderBridgePanel === 'function') renderBridgePanel();
       sendResponse({ ok: true });
       return false;
     }
@@ -4608,8 +5301,12 @@
     }
   };
 
+  const onWindowResize = () => {
+    layoutCornerOverlays();
+    if (typeof applyBridgePanelPosition === 'function') applyBridgePanelPosition();
+  };
+
   window.__t3GeminiBridgeCleanup = () => {
-    window.removeEventListener('resize', layoutCornerOverlays);
     if (activeSwitchResolve) {
       finishSwitchBar({ ok: true, action: 'cancelled', reason: '页面脚本重新注入' }, true);
     }
@@ -4634,6 +5331,7 @@
       observer.disconnect();
       observer = null;
     }
+    stopThemeObserver();
     if (autoContinuePollTimer) {
       clearInterval(autoContinuePollTimer);
       autoContinuePollTimer = null;
@@ -4641,6 +5339,10 @@
     if (assistantStableTimer) {
       clearTimeout(assistantStableTimer);
       assistantStableTimer = null;
+    }
+    if (assistantMutationCheckTimer) {
+      clearTimeout(assistantMutationCheckTimer);
+      assistantMutationCheckTimer = null;
     }
     if (assistantBaselineRefreshTimer) {
       clearTimeout(assistantBaselineRefreshTimer);
@@ -4670,6 +5372,15 @@
       clearTimeout(toastTimer);
       toastTimer = null;
     }
+    if (panelRefreshResetTimer) {
+      clearTimeout(panelRefreshResetTimer);
+      panelRefreshResetTimer = null;
+    }
+    if (persistPanelTimer) {
+      clearTimeout(persistPanelTimer);
+      persistPanelTimer = null;
+    }
+    pendingPanelSettingsPatch = null;
     if (queuePollTimer) {
       clearInterval(queuePollTimer);
       queuePollTimer = null;
@@ -4680,6 +5391,7 @@
       onMessageListener = null;
     }
     try { chrome.storage.onChanged.removeListener(onStorageChanged); } catch {}
+    window.removeEventListener('resize', onWindowResize);
     document.removeEventListener('visibilitychange', onVisibilityChange);
     window.removeEventListener('focus', onWindowFocus);
     window.removeEventListener('pageshow', onAutoContinueActivity);
@@ -4704,10 +5416,6 @@
     document.removeEventListener('wheel', swallowOwnUiTrustedEvent, { capture: true, passive: true });
     window.removeEventListener('t3-gemini-location-change', onSpaNavigation);
     autoContinuePending = null;
-    if (assistantStableTimer) {
-      clearTimeout(assistantStableTimer);
-      assistantStableTimer = null;
-    }
     if (autoApproveScanTimer) {
       clearTimeout(autoApproveScanTimer);
       autoApproveScanTimer = null;
@@ -4728,7 +5436,8 @@
 
   installHistoryHook();
   startObserver();
-  window.addEventListener('resize', layoutCornerOverlays);
+  startThemeObserver();
+  window.addEventListener('resize', onWindowResize);
   document.addEventListener('visibilitychange', onVisibilityChange);
   window.addEventListener('focus', onWindowFocus);
   window.addEventListener('pageshow', onAutoContinueActivity);
@@ -4753,6 +5462,7 @@
   document.addEventListener('keydown', swallowOwnUiTrustedEvent, true);
   document.addEventListener('wheel', swallowOwnUiTrustedEvent, { capture: true, passive: true });
   queuePollTimer = setInterval(() => {
+    if (cleanupIfContextInvalidated()) return;
     if (pendingQueue.length > 0 && !processing) onDomActivity();
     if (autoApproveEnabled) scanAndClickAutoApprove();
   }, 2500);
@@ -4774,6 +5484,12 @@
       if (response?.ok && response.settings) {
         autoAppendChatAnchorEnabled = response.settings.autoAppendChatAnchor !== false;
         autoApproveEnabled = response.settings.autoApproveEnabled !== false;
+        bridgePanelVisible = response.settings.bridgePanelVisible !== false;
+        bridgePanelCollapsed = response.settings.bridgePanelCollapsed === true;
+        bridgePanelPosition = response.settings.bridgePanelPosition || null;
+        if (typeof syncBridgePanelVisibility === 'function') syncBridgePanelVisibility();
+        if (typeof renderBridgePanel === 'function') renderBridgePanel();
+        if (typeof applyBridgePanelPosition === 'function') applyBridgePanelPosition();
         if (autoApproveEnabled) scheduleAutoApproveScan(300);
         if (response.settings.busyGuardSettings) {
           currentGuardSettings = routeQueue?.normalizeBusyGuardSettings

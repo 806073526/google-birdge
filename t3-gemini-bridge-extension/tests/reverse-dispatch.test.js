@@ -123,6 +123,39 @@ function loadReverseDispatchModule() {
   });
   assert.equal(reuseBusyFallback.action, 'create', '专用 Worker 标签忙碌时应回退新建后台标签页');
 
+  // 4.5) Worker tab selection for continue_chat / targetChatUrl
+  const contReuse = rd.selectGeminiWorkerTabAction({
+    mode: 'continue_chat',
+    targetChatUrl: 'https://gemini.google.com/u/0/app/contchat123',
+    tabs: [
+      { id: 10, url: 'https://gemini.google.com/app/other' },
+      { id: 22, url: 'https://gemini.google.com/app/contchat123', active: false }
+    ]
+  });
+  assert.equal(contReuse.action, 'reuse');
+  assert.equal(contReuse.tabId, 22);
+  assert.equal(contReuse.needsNavigate, false);
+  assert.equal(contReuse.isTargetChatTab, true);
+  assert.equal(contReuse.targetChatUrl, 'https://gemini.google.com/app/contchat123');
+
+  const contCreateTarget = rd.selectGeminiWorkerTabAction({
+    mode: 'continue_chat',
+    targetChatUrl: 'https://gemini.google.com/app/contmissing456',
+    tabs: [{ id: 10, url: 'https://gemini.google.com/app/other' }]
+  });
+  assert.equal(contCreateTarget.action, 'create');
+  assert.equal(contCreateTarget.active, false);
+  assert.equal(contCreateTarget.autoDiscardable, false);
+  assert.equal(contCreateTarget.url, 'https://gemini.google.com/app/contmissing456', '未打开该会话标签页时，后台新开标签页必须直达 targetChatUrl');
+
+  const contDegrade = rd.selectGeminiWorkerTabAction({
+    mode: 'continue_chat',
+    targetChatUrl: '',
+    tabs: [{ id: 10, url: 'https://gemini.google.com/app/other' }]
+  });
+  assert.equal(contDegrade.action, 'create');
+  assert.equal(contDegrade.url, rd.GEMINI_APP_URL);
+
   // 5) DOM completion fallback tracker (>= 5s stable + 3s grace)
   const tracker = rd.createDomFallbackTracker({
     baselineText: 'old reply',
@@ -184,6 +217,10 @@ function loadReverseDispatchModule() {
     setGeminiWorkerTabId: async (id) => { workerTabStore = id; return id; },
     inFlightGeminiTaskIds: new Set(),
     activeGeminiWorkerTasks: new Map(),
+    pendingContinueGeminiTasks: new Map(),
+    PATROL_INTERVAL_MS: 10000,
+    ensurePatrolTimer: () => {},
+    syncPatrolTimer: async () => {},
     appendDebugLog: async () => {},
     fetchServerBridgeStatus: async () => null,
     broadcastBridgeStatusToGeminiTabs: async () => {},
@@ -238,6 +275,9 @@ function loadReverseDispatchModule() {
     'postGeminiTaskFallbackComplete',
     'waitForGeminiWorkerTabReady',
     'waitForGeminiWorkerChatUrl',
+    'checkContinueChatTabBusy',
+    'enqueueContinueGeminiTask',
+    'retryPendingContinueGeminiTasks',
     'handleGeminiTaskDispatch',
     'handleGeminiTaskDomIdle'
   ];
@@ -587,6 +627,188 @@ function loadReverseDispatchModule() {
   assert.equal(retryDispatchRes.ok, true, 'retryable 失败后应自动重试一次并成功');
   assert.equal(dispatchAttempt, 2);
   assert.equal(retryDispatchRes.chatId, 'retried778899');
+
+  // 11) Bug #0 regression: handleGeminiTaskDomIdle rejects mismatched tabId or chatUrl
+  const boundWorkerTabId = 777;
+  bgCtx.activeGeminiWorkerTasks.set(boundWorkerTabId, {
+    taskId: 'gw_a307fe7b',
+    mode: 'new_chat',
+    ackedChatId: '8eac98d44eba713e',
+    ackedChatUrl: 'https://gemini.google.com/app/8eac98d44eba713e'
+  });
+  bgCtx.fetch = async (url, opts = {}) => {
+    fetchCalls.push({ url, method: opts.method || 'GET', body: opts.body ? JSON.parse(opts.body) : null });
+    if (url.endsWith('/local/gemini-tasks/gw_a307fe7b')) {
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          task: {
+            taskId: 'gw_a307fe7b',
+            status: 'running',
+            workerTabId: boundWorkerTabId,
+            chatId: '8eac98d44eba713e',
+            chatUrl: 'https://gemini.google.com/app/8eac98d44eba713e'
+          }
+        })
+      };
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  const fbCountBeforeCrossTalk = fetchCalls.filter((c) => c.url.includes('/fallback-complete')).length;
+
+  const wrongTabDomIdle = await bgCtx.handleGeminiTaskDomIdle(
+    { taskId: 'gw_a307fe7b', text: 'AI排班总结', chatUrl: 'https://gemini.google.com/app/8eac98d44eba713e' },
+    888
+  );
+  assert.equal(wrongTabDomIdle.rejected, true, '非绑定 tabId 不得触发 fallback-complete');
+  assert.equal(fetchCalls.filter((c) => c.url.includes('/fallback-complete')).length, fbCountBeforeCrossTalk);
+  assert.equal(bgCtx.activeGeminiWorkerTasks.get(boundWorkerTabId)?.taskId, 'gw_a307fe7b');
+
+  const wrongChatDomIdle = await bgCtx.handleGeminiTaskDomIdle(
+    { taskId: 'gw_a307fe7b', text: 'AI排班总结', chatUrl: 'https://gemini.google.com/app/295b6a9c9363f821' },
+    boundWorkerTabId
+  );
+  assert.equal(wrongChatDomIdle.rejected, true, '非绑定 chatUrl 不得触发 fallback-complete');
+  assert.equal(fetchCalls.filter((c) => c.url.includes('/fallback-complete')).length, fbCountBeforeCrossTalk);
+
+  // 12) continue_chat E2E in background.js: reuse idle, queue busy without focus/draft loss, create background tab at targetChatUrl
+  bgCtx.activeGeminiWorkerTasks.clear();
+  const idleContTab = { id: 901, url: 'https://gemini.google.com/app/cont_idle_1', active: false, status: 'complete' };
+  const busyContTab = { id: 902, url: 'https://gemini.google.com/app/cont_busy_2', active: true, status: 'complete' };
+  mockTabs.set(idleContTab.id, idleContTab);
+  mockTabs.set(busyContTab.id, busyContTab);
+
+  let busyContGenerating = true;
+  let busyContHasDraft = true;
+  const contSentMessages = [];
+  const createdContUrls = [];
+  bgCtx.chrome.tabs.create = async (opts) => {
+    const tab = { id: nextTabId++, url: opts.url, active: opts.active, status: 'complete' };
+    mockTabs.set(tab.id, tab);
+    createdContUrls.push(opts);
+    return tab;
+  };
+  bgCtx.sendTabMessageWithTimeout = async (tabId, msg) => {
+    contSentMessages.push({ tabId, msg });
+    if (msg.type === 't3-gemini-status') {
+      if (tabId === busyContTab.id) {
+        return {
+          ok: true,
+          hasInput: true,
+          generating: busyContGenerating,
+          hasDraft: busyContHasDraft,
+          busy: busyContGenerating || busyContHasDraft,
+          url: mockTabs.get(tabId)?.url || ''
+        };
+      }
+      return { ok: true, hasInput: true, generating: false, hasDraft: false, busy: false, url: mockTabs.get(tabId)?.url || '' };
+    }
+    if (msg.type === 't3-gemini-reverse-dispatch') {
+      return { ok: true, action: 'sent', taskId: msg.taskId, url: mockTabs.get(tabId)?.url || '' };
+    }
+    return { ok: true };
+  };
+
+  // 12a) Reuse open idle matching tab
+  const createdBeforeIdleCont = createdContUrls.length;
+  const contIdleRes = await bgCtx.handleGeminiTaskDispatch({
+    taskId: 'gw_cont_idle',
+    wrappedPrompt: '@Local Windows Dev Mcp\ncontinue idle',
+    mode: 'continue_chat',
+    targetChatUrl: 'https://gemini.google.com/app/cont_idle_1'
+  });
+  assert.equal(contIdleRes.ok, true);
+  assert.equal(contIdleRes.tabId, idleContTab.id, '已有空闲同 chatId 标签页时应直接复用');
+  assert.equal(createdContUrls.length, createdBeforeIdleCont, '复用已有标签页不得新建标签页');
+  assert.equal(
+    contSentMessages.find((m) => m.msg.taskId === 'gw_cont_idle' && m.msg.type === 't3-gemini-reverse-dispatch')?.msg.targetChatUrl,
+    'https://gemini.google.com/app/cont_idle_1'
+  );
+  bgCtx.activeGeminiWorkerTasks.delete(idleContTab.id);
+
+  // 12b) Busy matching tab -> queues without stealing focus or overwriting draft, then retries when idle
+  const updatesBeforeBusy = tabUpdates.length;
+  const contBusyRes = await bgCtx.handleGeminiTaskDispatch({
+    taskId: 'gw_cont_busy',
+    wrappedPrompt: '@Local Windows Dev Mcp\ncontinue busy',
+    mode: 'continue_chat',
+    targetChatUrl: 'https://gemini.google.com/app/cont_busy_2'
+  });
+  assert.equal(contBusyRes.ok, true);
+  assert.equal(contBusyRes.queued, true);
+  assert.equal(contBusyRes.action, 'queued-busy');
+  assert.equal(bgCtx.pendingContinueGeminiTasks.has('gw_cont_busy'), true);
+  assert.equal(createdContUrls.length, createdBeforeIdleCont, '目标标签忙碌排队时不得另开重复标签页');
+  assert.equal(
+    tabUpdates.slice(updatesBeforeBusy).some((u) => u.patch && u.patch.active === true),
+    false,
+    '忙碌排队期间绝不能强抢焦点'
+  );
+  assert.equal(
+    contSentMessages.some((m) => m.msg.taskId === 'gw_cont_busy' && m.msg.type === 't3-gemini-reverse-dispatch'),
+    false,
+    '目标标签忙碌或有草稿时绝不能覆盖输入框'
+  );
+
+  // Tab becomes idle -> retryPendingContinueGeminiTasks dispatches cleanly
+  busyContGenerating = false;
+  busyContHasDraft = false;
+  const retriedCount = await bgCtx.retryPendingContinueGeminiTasks();
+  assert.equal(retriedCount, 1);
+  assert.equal(bgCtx.pendingContinueGeminiTasks.has('gw_cont_busy'), false);
+  assert.equal(
+    contSentMessages.some((m) => m.tabId === busyContTab.id && m.msg.taskId === 'gw_cont_busy' && m.msg.type === 't3-gemini-reverse-dispatch'),
+    true,
+    '目标标签空闲后应自动完成续接发送'
+  );
+  bgCtx.activeGeminiWorkerTasks.delete(busyContTab.id);
+
+  // 12c) Unopened targetChatUrl -> opens background tab directly to targetChatUrl
+  const contNewTabRes = await bgCtx.handleGeminiTaskDispatch({
+    taskId: 'gw_cont_create',
+    wrappedPrompt: '@Local Windows Dev Mcp\ncontinue new tab',
+    mode: 'continue_chat',
+    targetChatUrl: 'https://gemini.google.com/app/cont_unopened_3'
+  });
+  assert.equal(contNewTabRes.ok, true);
+  const createdForCont = createdContUrls[createdContUrls.length - 1];
+  assert.equal(createdForCont.active, false);
+  assert.equal(createdForCont.url, 'https://gemini.google.com/app/cont_unopened_3', '未打开该会话时应后台直达 targetChatUrl');
+
+  // 13) content.js startReverseDispatchDomWatcher aborts when location switches away from boundChatId
+  let watcherTick = null;
+  let currentWatcherUrl = 'https://gemini.google.com/app/8eac98d44eba713e';
+  const watcherMessages = [];
+  const watcherCtx = {
+    reverseDispatchWatcherTimer: null,
+    activeReverseDispatchTask: null,
+    setInterval: (fn) => { watcherTick = fn; return 123; },
+    clearInterval: () => { watcherTick = null; },
+    now: () => 50000,
+    isGenerating: () => false,
+    collectAssistantMessages: () => ['无关标签页的 AI 排班总结'],
+    location: { get href() { return currentWatcherUrl; } },
+    extractCurrentChatIdFromUrl: (u) => /\/app\/([^/?#]+)/.exec(String(u || ''))?.[1] || '',
+    chrome: {
+      runtime: {
+        sendMessage: async (msg) => { watcherMessages.push(msg); return { ok: true }; }
+      }
+    }
+  };
+  vm.createContext(watcherCtx);
+  vm.runInContext([
+    extractFunction(contentSource, 'stopReverseDispatchDomWatcher'),
+    extractFunction(contentSource, 'startReverseDispatchDomWatcher')
+  ].join('\n;\n'), watcherCtx);
+
+  watcherCtx.startReverseDispatchDomWatcher('gw_a307fe7b', { count: 1, latestText: 'old' });
+  assert.equal(watcherCtx.activeReverseDispatchTask.boundChatId, '8eac98d44eba713e');
+  // Simulate SPA navigating to another chat tab/conversation
+  currentWatcherUrl = 'https://gemini.google.com/app/295b6a9c9363f821';
+  watcherTick();
+  assert.equal(watcherCtx.activeReverseDispatchTask, null, '切离原绑定 chatId 后必须立即中止 DOM 兜底监听');
+  assert.equal(watcherMessages.length, 0, '切离原会话后绝不能发送 gemini-task-dom-idle');
 
   console.log('extension reverse-dispatch tests passed: SSE wiring, login redirect fail-fast, taskId dedupe, background worker tab autoDiscardable=false, reuse_worker, DOM 5s+3s fallback, own-UI send guard, stale draft cleanup, hidden-tab Enter fallback, retryable retry, and status dot tooltip');
 })().catch((err) => {

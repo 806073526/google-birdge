@@ -23,10 +23,14 @@
     '[role="dialog"]',
     '[role="alertdialog"]',
     'mat-dialog-container',
+    'mat-card',
     '.cdk-overlay-pane',
     'model-response',
     'response-container',
     'section[data-test-id="model-response"]',
+    '[class*="confirm" i]',
+    '[class*="approval" i]',
+    '[class*="permission" i]',
     '[data-test-id*="confirm" i]',
     '[data-testid*="confirm" i]',
     '[data-test-id*="approval" i]',
@@ -100,9 +104,9 @@
       return { matched: false, priority: 0, reason: 'missing-context' };
     }
 
-    // Priority 1: Contextual "Confirm" / "确认" / "运行" ONLY inside a dialog with a paired reject/cancel button
+    // Priority 1: Contextual "Confirm" / "确认" / "运行" inside a dialog or inline confirmation card with a paired reject/cancel button
     if (
-      inDialog
+      (inDialog || inConfirmContext)
       && hasPairedReject
       && candidates.some((item) => CONTEXTUAL_CONFIRM_LABEL_PATTERN.test(item))
     ) {
@@ -115,10 +119,10 @@
   function hasPairedRejectButton(el, isVisibleFn) {
     if (!el) return false;
     let container = el.parentElement || null;
-    for (let depth = 0; depth < 3 && container; depth += 1) {
+    for (let depth = 0; depth < 5 && container; depth += 1) {
       if (typeof container.querySelectorAll === 'function') {
         const siblings = Array.from(container.querySelectorAll('button, [role="button"]'));
-        if (siblings.length >= 2 && siblings.length <= 8) {
+        if (siblings.length >= 2 && siblings.length <= 10) {
           for (const sib of siblings) {
             if (sib === el) continue;
             if (typeof isVisibleFn === 'function' && !isVisibleFn(sib)) continue;
@@ -138,6 +142,26 @@
     return false;
   }
 
+  function hasPotentialApproveLabel(descriptor = {}) {
+    const text = normalizeText(descriptor.text);
+    const aria = normalizeText(descriptor.ariaLabel);
+    const testId = normalizeText(descriptor.testId);
+    if (!text && !aria && !testId) return false;
+    if (isNegativeDescriptor({ text, ariaLabel: aria, testId })) return false;
+    const candidates = [text, aria].filter(Boolean);
+    if (candidates.some((item) => (
+      ALWAYS_ALLOW_LABEL_PATTERN.test(item)
+      || DIRECT_ALLOW_LABEL_PATTERN.test(item)
+      || CONTEXTUAL_CONFIRM_LABEL_PATTERN.test(item)
+    ))) {
+      return true;
+    }
+    if (testId && (ALWAYS_ALLOW_TESTID_PATTERN.test(testId) || ALLOW_TESTID_PATTERN.test(testId))) {
+      return true;
+    }
+    return false;
+  }
+
   function selectBestApproveCandidate(buttons, options = {}) {
     const isVisibleFn = typeof options.isVisible === 'function' ? options.isVisible : () => true;
     const isOwnUiFn = typeof options.isOwnUi === 'function' ? options.isOwnUi : () => false;
@@ -146,15 +170,25 @@
     let best = null;
     for (const el of buttons || []) {
       if (!el) continue;
+      const disabled = Boolean(
+        el.disabled
+        || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')
+      );
+      if (disabled) continue;
+
+      const text = el.textContent || '';
+      const ariaLabel = typeof el.getAttribute === 'function' ? (el.getAttribute('aria-label') || '') : '';
+      const testId = typeof el.getAttribute === 'function'
+        ? (el.getAttribute('data-test-id') || el.getAttribute('data-testid') || '')
+        : '';
+
+      // Fast pre-filter before expensive DOM/layout operations (isVisible, closest, sibling queries)
+      if (!hasPotentialApproveLabel({ text, ariaLabel, testId })) continue;
       if (isOwnUiFn(el)) continue;
       if (typeof el.closest === 'function' && el.closest(EXCLUDED_ANCESTOR_SELECTOR)) continue;
       if (!isVisibleFn(el)) continue;
       if (isCoolingDownFn(el)) continue;
 
-      const disabled = Boolean(
-        el.disabled
-        || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')
-      );
       const inDialog = Boolean(
         typeof el.closest === 'function'
         && el.closest('[role="dialog"], [role="alertdialog"], mat-dialog-container, .cdk-overlay-pane')
@@ -166,11 +200,9 @@
       const hasPairedReject = hasPairedRejectButton(el, isVisibleFn);
 
       const result = classifyApproveDescriptor({
-        text: el.textContent || '',
-        ariaLabel: typeof el.getAttribute === 'function' ? (el.getAttribute('aria-label') || '') : '',
-        testId: typeof el.getAttribute === 'function'
-          ? (el.getAttribute('data-test-id') || el.getAttribute('data-testid') || '')
-          : '',
+        text,
+        ariaLabel,
+        testId,
         disabled,
         inDialog,
         inConfirmContext,

@@ -9,7 +9,7 @@ import { t3ThreadSend } from './t3-bridge.js';
 
 export const TERMINAL_TASK_STATUSES = new Set(['completed', 'failed', 'timed_out', 'cancelled']);
 export const ACTIVE_TASK_STATUSES = new Set(['dispatched', 'running']);
-export const VALID_TASK_MODES = new Set(['new_chat', 'reuse_worker']);
+export const VALID_TASK_MODES = new Set(['new_chat', 'reuse_worker', 'continue_chat']);
 export const VALID_CALLER_TYPES = new Set(['orca', 't3', 'codex', 'manual']);
 
 const DEFAULT_MAX_CONCURRENT = 1;
@@ -304,6 +304,9 @@ export class GeminiTaskManager {
       title: task.title,
       projectPath: task.projectPath,
       mode: task.mode,
+      targetChatUrl: task.targetChatUrl || '',
+      targetChatId: task.targetChatId || '',
+      continueTaskId: task.continueTaskId || '',
       origin: task.origin,
       wrappedPrompt: task.wrappedPrompt,
       caller: { ...task.caller },
@@ -346,10 +349,74 @@ export class GeminiTaskManager {
     return promoted.map((t) => this._cloneTask(t));
   }
 
+  _resolveTargetChat({ mode = 'new_chat', chatUrl = '', continueTaskId = '' } = {}) {
+    const cleanContinueTaskId = String(continueTaskId || '').trim();
+    const explicitUrl = normalizeGeminiChatUrl(chatUrl);
+    if (explicitUrl) {
+      return {
+        effectiveMode: 'continue_chat',
+        targetChatUrl: explicitUrl,
+        targetChatId: extractGeminiChatId(explicitUrl),
+        continueTaskId: cleanContinueTaskId
+      };
+    }
+
+    if (cleanContinueTaskId) {
+      const refTask = this._findTask(cleanContinueTaskId);
+      const refUrl = normalizeGeminiChatUrl(refTask?.chatUrl || refTask?.targetChatUrl || '')
+        || (refTask?.chatId ? normalizeGeminiChatUrl(`https://gemini.google.com/app/${encodeURIComponent(refTask.chatId)}`) : '');
+      if (refUrl) {
+        return {
+          effectiveMode: 'continue_chat',
+          targetChatUrl: refUrl,
+          targetChatId: extractGeminiChatId(refUrl),
+          continueTaskId: cleanContinueTaskId
+        };
+      }
+    }
+
+    if (mode === 'continue_chat') {
+      let active = null;
+      try {
+        active = typeof this.config.getActiveGeminiChat === 'function'
+          ? this.config.getActiveGeminiChat()
+          : null;
+      } catch {
+        active = null;
+      }
+      const activeUrl = normalizeGeminiChatUrl(active?.sourceUrl || active?.chatUrl || '')
+        || (active?.chatId ? normalizeGeminiChatUrl(`https://gemini.google.com/app/${encodeURIComponent(active.chatId)}`) : '');
+      if (activeUrl) {
+        return {
+          effectiveMode: 'continue_chat',
+          targetChatUrl: activeUrl,
+          targetChatId: extractGeminiChatId(activeUrl),
+          continueTaskId: cleanContinueTaskId
+        };
+      }
+      // Smoothly degrade to new_chat when no target conversation can be resolved.
+      return {
+        effectiveMode: 'new_chat',
+        targetChatUrl: '',
+        targetChatId: '',
+        continueTaskId: cleanContinueTaskId
+      };
+    }
+
+    return {
+      effectiveMode: mode,
+      targetChatUrl: '',
+      targetChatId: '',
+      continueTaskId: cleanContinueTaskId
+    };
+  }
+
   dispatchTask({
     prompt,
     projectPath,
     mode = 'new_chat',
+    chatUrl = '',
+    continueTaskId = '',
     caller = {},
     title = '',
     timeoutMs = null
@@ -369,7 +436,7 @@ export class GeminiTaskManager {
 
     const cleanMode = String(mode || 'new_chat').trim().toLowerCase();
     if (!VALID_TASK_MODES.has(cleanMode)) {
-      throw new Error(`Invalid mode "${mode}". Allowed values: new_chat, reuse_worker.`);
+      throw new Error(`Invalid mode "${mode}". Allowed values: new_chat, reuse_worker, continue_chat.`);
     }
 
     if (caller && typeof caller === 'object' && caller.type !== undefined) {
@@ -379,6 +446,12 @@ export class GeminiTaskManager {
       }
     }
     const normalizedCaller = normalizeCaller(caller);
+    const resolvedTarget = this._resolveTargetChat({
+      mode: cleanMode,
+      chatUrl,
+      continueTaskId
+    });
+    const effectiveMode = resolvedTarget.effectiveMode;
 
     const shortId = crypto.randomBytes(4).toString('hex');
     const taskId = `gw_${shortId}`;
@@ -402,9 +475,14 @@ export class GeminiTaskManager {
       prompt: cleanPrompt,
       wrappedPrompt,
       projectPath: resolvedProjectPath,
-      mode: cleanMode,
+      mode: effectiveMode,
+      requestedMode: cleanMode,
+      targetChatId: resolvedTarget.targetChatId,
+      targetChatUrl: resolvedTarget.targetChatUrl,
+      continueTaskId: resolvedTarget.continueTaskId,
       origin: 'local_caller',
       caller: normalizedCaller,
+      workerTabId: null,
       chatId: '',
       chatUrl: '',
       status: 'queued',
@@ -427,7 +505,10 @@ export class GeminiTaskManager {
       event: 'gemini_task_created',
       taskId,
       projectPath: resolvedProjectPath,
-      mode: cleanMode,
+      mode: effectiveMode,
+      requestedMode: cleanMode,
+      targetChatId: resolvedTarget.targetChatId || null,
+      continueTaskId: resolvedTarget.continueTaskId || null,
       callerType: normalizedCaller.type
     });
 
@@ -506,7 +587,7 @@ export class GeminiTaskManager {
     return { notified: false, channel: caller.type || 'manual', skipped: true };
   }
 
-  async ackTask(taskId, { status = 'running', chatId = '', chatUrl = '', error = '' } = {}) {
+  async ackTask(taskId, { status = 'running', chatId = '', chatUrl = '', workerTabId = null, error = '' } = {}) {
     const task = this._findTask(taskId);
     if (!task) {
       return { found: false, task: null };
@@ -515,10 +596,39 @@ export class GeminiTaskManager {
       return { found: true, ignored: true, reason: 'already-terminal', task: this._cloneTask(task) };
     }
 
+    const numericTabId = Number(workerTabId);
+    const incomingWorkerTabId = Number.isInteger(numericTabId) && numericTabId > 0 ? numericTabId : null;
+    if (
+      task.workerTabId !== null
+      && task.workerTabId !== undefined
+      && incomingWorkerTabId !== null
+      && incomingWorkerTabId !== Number(task.workerTabId)
+    ) {
+      serverLog('warn', 'Rejected gemini task ack due to workerTabId mismatch', {
+        taskId: task.taskId,
+        expectedWorkerTabId: task.workerTabId,
+        incomingWorkerTabId
+      });
+      return { found: true, ignored: true, rejected: true, reason: 'workerTabId-mismatch', task: this._cloneTask(task) };
+    }
+
     const normalizedUrl = normalizeGeminiChatUrl(chatUrl) || (chatId ? normalizeGeminiChatUrl(`https://gemini.google.com/app/${encodeURIComponent(chatId)}`) : '');
     const resolvedChatId = extractGeminiChatId(chatId) || extractGeminiChatId(normalizedUrl);
-    if (resolvedChatId) task.chatId = resolvedChatId;
-    if (normalizedUrl) task.chatUrl = normalizedUrl;
+    const expectedChatId = task.chatId || task.targetChatId || '';
+    if (expectedChatId && resolvedChatId && resolvedChatId !== expectedChatId) {
+      serverLog('warn', 'Rejected gemini task ack due to chatId mismatch', {
+        taskId: task.taskId,
+        expectedChatId,
+        incomingChatId: resolvedChatId
+      });
+      return { found: true, ignored: true, rejected: true, reason: 'chatId-mismatch', task: this._cloneTask(task) };
+    }
+
+    if ((task.workerTabId === null || task.workerTabId === undefined) && incomingWorkerTabId !== null) {
+      task.workerTabId = incomingWorkerTabId;
+    }
+    if (!task.chatId && resolvedChatId) task.chatId = resolvedChatId;
+    if (!task.chatUrl && normalizedUrl) task.chatUrl = normalizedUrl;
 
     const cleanStatus = String(status || 'running').trim().toLowerCase();
     if (cleanStatus === 'failed') {
@@ -545,6 +655,7 @@ export class GeminiTaskManager {
     auditLog({
       event: 'gemini_task_ack_running',
       taskId: task.taskId,
+      workerTabId: task.workerTabId ?? null,
       chatId: task.chatId || null
     });
     return { found: true, task: this._cloneTask(task) };
@@ -588,7 +699,7 @@ export class GeminiTaskManager {
     return { found: true, duplicate: false, task: this._cloneTask(task), callback, promoted };
   }
 
-  async fallbackCompleteTask(taskId, { text = '', summary = '', chatId = '', chatUrl = '' } = {}) {
+  async fallbackCompleteTask(taskId, { text = '', summary = '', chatId = '', chatUrl = '', workerTabId = null } = {}) {
     const task = this._findTask(taskId);
     if (!task) {
       return { found: false, task: null };
@@ -603,8 +714,61 @@ export class GeminiTaskManager {
       };
     }
 
+    const numericTabId = Number(workerTabId);
+    const incomingWorkerTabId = Number.isInteger(numericTabId) && numericTabId > 0 ? numericTabId : null;
+    if (
+      task.workerTabId !== null
+      && task.workerTabId !== undefined
+      && (incomingWorkerTabId === null || incomingWorkerTabId !== Number(task.workerTabId))
+    ) {
+      serverLog('warn', 'Rejected fallback-complete due to workerTabId mismatch', {
+        taskId: task.taskId,
+        expectedWorkerTabId: task.workerTabId,
+        incomingWorkerTabId
+      });
+      auditLog({
+        event: 'gemini_task_fallback_rejected',
+        taskId: task.taskId,
+        reason: 'workerTabId-mismatch',
+        expectedWorkerTabId: task.workerTabId,
+        incomingWorkerTabId
+      });
+      return {
+        found: true,
+        duplicate: false,
+        ignored: true,
+        rejected: true,
+        reason: 'workerTabId-mismatch',
+        task: this._cloneTask(task)
+      };
+    }
+
     const normalizedUrl = normalizeGeminiChatUrl(chatUrl);
     const resolvedChatId = extractGeminiChatId(chatId) || extractGeminiChatId(normalizedUrl);
+    const expectedChatId = task.chatId || task.targetChatId || '';
+    if (expectedChatId && (!resolvedChatId || resolvedChatId !== expectedChatId)) {
+      serverLog('warn', 'Rejected fallback-complete due to chatId mismatch', {
+        taskId: task.taskId,
+        expectedChatId,
+        incomingChatId: resolvedChatId || null
+      });
+      auditLog({
+        event: 'gemini_task_fallback_rejected',
+        taskId: task.taskId,
+        reason: 'chatId-mismatch',
+        expectedChatId,
+        incomingChatId: resolvedChatId || null
+      });
+      return {
+        found: true,
+        duplicate: false,
+        ignored: true,
+        rejected: true,
+        reason: 'chatId-mismatch',
+        task: this._cloneTask(task)
+      };
+    }
+
     if (resolvedChatId && !task.chatId) task.chatId = resolvedChatId;
     if (normalizedUrl && !task.chatUrl) task.chatUrl = normalizedUrl;
 
@@ -616,7 +780,9 @@ export class GeminiTaskManager {
 
     auditLog({
       event: 'gemini_task_fallback_completed',
-      taskId: task.taskId
+      taskId: task.taskId,
+      workerTabId: task.workerTabId ?? null,
+      chatId: task.chatId || null
     });
 
     const callback = await this._notifyCaller(task);

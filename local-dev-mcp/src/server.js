@@ -757,6 +757,8 @@ app.post('/local/gemini-tasks/dispatch', express.text({ type: '*/*', limit: '512
       prompt: body.prompt,
       projectPath: body.projectPath,
       mode: body.mode || 'new_chat',
+      chatUrl: body.chatUrl || body.targetChatUrl || '',
+      continueTaskId: body.continueTaskId || '',
       caller: body.caller || {},
       title: body.title || '',
       timeoutMs: body.timeoutMs ?? (body.timeoutSeconds ? Number(body.timeoutSeconds) * 1000 : null)
@@ -798,10 +800,15 @@ app.post('/local/gemini-tasks/:taskId/ack', express.text({ type: '*/*', limit: '
       status: body.status || 'running',
       chatId: body.chatId || '',
       chatUrl: body.chatUrl || '',
+      workerTabId: body.workerTabId ?? body.tabId ?? null,
       error: body.error || ''
     });
     if (!result.found) {
       res.status(404).json({ ok: false, error: 'Task not found' });
+      return;
+    }
+    if (result.rejected) {
+      res.status(409).json({ ok: false, ...result });
       return;
     }
     res.status(200).json({ ok: true, ...result });
@@ -821,10 +828,15 @@ app.post('/local/gemini-tasks/:taskId/fallback-complete', express.text({ type: '
       text: body.text || '',
       summary: body.summary || '',
       chatId: body.chatId || '',
-      chatUrl: body.chatUrl || ''
+      chatUrl: body.chatUrl || '',
+      workerTabId: body.workerTabId ?? body.tabId ?? null
     });
     if (!result.found) {
       res.status(404).json({ ok: false, error: 'Task not found' });
+      return;
+    }
+    if (result.rejected) {
+      res.status(409).json({ ok: false, ...result });
       return;
     }
     res.status(200).json({ ok: true, ...result });

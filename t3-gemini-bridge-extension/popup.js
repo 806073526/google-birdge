@@ -43,6 +43,8 @@ const els = {
   blockOnEditing: document.getElementById('blockOnEditing'),
   blockOnGenerating: document.getElementById('blockOnGenerating'),
   blockOnRecentActivity: document.getElementById('blockOnRecentActivity'),
+  bridgePanelVisible: document.getElementById('bridgePanelVisible'),
+  btnResetPanelPosition: document.getElementById('btnResetPanelPosition'),
   pendingCallbacks: document.getElementById('pendingCallbacks'),
   patrolStatus: document.getElementById('patrolStatus'),
   guardTimingInfo: document.getElementById('guardTimingInfo')
@@ -343,6 +345,9 @@ async function refreshState() {
       els.blockOnGenerating.checked = settings.busyGuardSettings.blockOnGenerating !== false;
       els.blockOnRecentActivity.checked = settings.busyGuardSettings.blockOnRecentActivity !== false;
     }
+    if (els.bridgePanelVisible) {
+      els.bridgePanelVisible.checked = settings.bridgePanelVisible !== false;
+    }
     renderPendingCallbacks(state.pendingCallbacks || []);
     renderPatrolStatus(state.patrolStatus || null);
     renderGuardTimingInfo(settings);
@@ -443,6 +448,16 @@ els.blockOnGenerating?.addEventListener('change', () => {
 });
 els.blockOnRecentActivity?.addEventListener('change', () => {
   persistBusyGuard({ blockOnRecentActivity: els.blockOnRecentActivity.checked }, '已保存：键鼠空闲保护策略');
+});
+els.bridgePanelVisible?.addEventListener('change', () => {
+  const visible = els.bridgePanelVisible.checked;
+  persistSettings(
+    { bridgePanelVisible: visible },
+    visible ? '已显示 Gemini 页面悬浮面板' : '已隐藏 Gemini 页面悬浮面板'
+  );
+});
+els.btnResetPanelPosition?.addEventListener('click', () => {
+  persistSettings({ bridgePanelPosition: null }, '已重置悬浮面板至默认位置');
 });
 els.pendingCallbacks?.addEventListener('click', async (event) => {
   const button = event.target.closest('button[data-pending-action]');

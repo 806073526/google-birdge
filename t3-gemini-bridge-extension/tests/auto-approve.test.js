@@ -138,6 +138,10 @@ function makeButton({ text = '', ariaLabel = '', testId = '', disabled = false, 
   const popupJs = fs.readFileSync(path.join(rootDir, 'popup.js'), 'utf8');
   assert.match(popupJs, /autoApproveEnabled/, 'popup.js must wire autoApproveEnabled');
 
+  const bgSrc = fs.readFileSync(path.join(rootDir, 'background.js'), 'utf8');
+  assert.match(bgSrc, /auto-approve-core\.js/, 'background.js executeScript must inject auto-approve-core.js on reload');
+  assert.match(bgSrc, /floating-panel-core\.js/, 'background.js executeScript must inject floating-panel-core.js on reload');
+
   const contentSrc = fs.readFileSync(path.join(rootDir, 'content.js'), 'utf8');
   assert.match(contentSrc, /scanAndClickAutoApprove/, 'content.js must include scanAndClickAutoApprove');
   assert.match(contentSrc, /changes\.autoApproveEnabled/, 'content.js must react to storage changes for autoApproveEnabled');

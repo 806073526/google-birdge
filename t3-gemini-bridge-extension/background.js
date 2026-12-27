@@ -12,6 +12,7 @@ import {
   getConsumedPendingKeys,
   getGeminiWorkerTabId,
   getPendingCallbacks,
+  getRecentEvents,
   getSeenEventIds,
   getSeenGeminiTaskIds,
   getSettings,
@@ -24,6 +25,7 @@ import {
   markSeenEventsBatch,
   markSeenGeminiTaskId,
   mergeRecentEvents,
+  parseEventTimestampMs,
   recordAutoContinueResult,
   recordThreadRoute,
   releasePendingCallbackClaim,
@@ -107,6 +109,7 @@ let serverRunningTasks = {
 const localDispatchedTasks = new Map();
 const inFlightGeminiTaskIds = new Set();
 const activeGeminiWorkerTasks = new Map();
+const pendingContinueGeminiTasks = new Map();
 let recentDebugLogs = [];
 let debugPushTimer = null;
 let deliveringLock = Promise.resolve();
@@ -470,7 +473,7 @@ async function injectContentScript(tabId) {
   try {
     await chrome.scripting.executeScript({
       target: { tabId },
-      files: ['route-queue-core.js', 'pending-consumption-core.js', 'auto-continue-rules.js', 'mention-prefix.js', 'content-observer.js', 'content.js']
+      files: ['route-queue-core.js', 'pending-consumption-core.js', 'auto-continue-rules.js', 'mention-prefix.js', 'content-observer.js', 'auto-approve-core.js', 'floating-panel-core.js', 'floating-panel-view.js', 'content.js']
     });
     return true;
   } catch {
@@ -763,15 +766,14 @@ function pruneLocalDispatchedTasks(nowMs = Date.now()) {
   }
 }
 
-async function buildBridgeStatusSummaryForTab(tabId, tabUrl = '') {
+async function collectBridgeStatusSnapshot() {
   pruneLocalDispatchedTasks();
-  const [resolved, pendingList] = await Promise.all([
+  const [resolved, pendingList, autoContinue, recentEventsRaw] = await Promise.all([
     resolveBoundGeminiTab(),
-    getPendingCallbacks()
+    getPendingCallbacks(),
+    getAutoContinueState().catch(() => ({ streak: 0, last: null })),
+    getRecentEvents().catch(() => [])
   ]);
-  const liveUrl = tabUrl || (tabId && Number(resolved.tab?.id) === Number(tabId) ? (resolved.tab?.url || '') : '');
-  const currentChatId = extractChatId(liveUrl || '');
-  const bound = Boolean(resolved.tab?.id && tabId !== undefined && tabId !== null && Number(resolved.tab.id) === Number(tabId));
   const pendingCount = Array.isArray(pendingList) ? pendingList.length : 0;
   const serverTotal = Number(serverRunningTasks.total) || 0;
   const localTotal = localDispatchedTasks.size;
@@ -781,6 +783,47 @@ async function buildBridgeStatusSummaryForTab(tabId, tabUrl = '') {
   );
   const geminiWebQueued = Number(serverRunningTasks.geminiWebQueued) || 0;
   const runningTasksCount = Math.max(serverTotal, localTotal + activeGeminiWorkerTasks.size);
+  const recentEvents = Array.isArray(recentEventsRaw)
+    ? recentEventsRaw.slice(0, 8).map((ev) => {
+        const createdAtMs = parseEventTimestampMs(ev);
+        return {
+          eventId: ev?.eventId || '',
+          time: ev?.time || '',
+          createdAtMs,
+          at: createdAtMs || Number(ev?.at || ev?.timestamp || 0) || 0,
+          provider: ev?.provider || ev?.source || '',
+          status: ev?.status || '',
+          threadId: ev?.threadId || '',
+          sessionId: ev?.sessionId || '',
+          title: ev?.title || ev?.threadTitle || '',
+          summary: ev?.summary || ev?.message || ''
+        };
+      })
+    : [];
+  return {
+    resolved,
+    pendingCount,
+    autoContinue,
+    runningTasksCount,
+    geminiWebRunning,
+    geminiWebQueued,
+    recentEvents
+  };
+}
+
+function buildBridgeStatusSummaryFromSnapshot(snapshot, tabId, tabUrl = '') {
+  const {
+    resolved,
+    pendingCount,
+    autoContinue,
+    runningTasksCount,
+    geminiWebRunning,
+    geminiWebQueued,
+    recentEvents
+  } = snapshot;
+  const liveUrl = tabUrl || (tabId && Number(resolved.tab?.id) === Number(tabId) ? (resolved.tab?.url || '') : '');
+  const currentChatId = extractChatId(liveUrl || '');
+  const bound = Boolean(resolved.tab?.id && tabId !== undefined && tabId !== null && Number(resolved.tab.id) === Number(tabId));
   return {
     sseStatus: {
       state: sseStatus?.state || 'disconnected',
@@ -791,10 +834,18 @@ async function buildBridgeStatusSummaryForTab(tabId, tabUrl = '') {
     boundTabId: resolved.tab?.id ?? null,
     boundTabUrl: resolved.settings?.boundTabUrl || '',
     currentChatId,
+    mode: resolved.settings?.mode || 'semi',
+    autoContinueEnabled: resolved.settings?.autoContinueEnabled !== false,
+    autoContinueStreak: Number(autoContinue?.streak) || 0,
+    autoContinueMaxStreak: Math.min(2000, Math.max(1, Number(resolved.settings?.autoContinueMaxStreak) || 2000)),
+    autoApproveEnabled: resolved.settings?.autoApproveEnabled !== false,
+    bridgePanelVisible: resolved.settings?.bridgePanelVisible !== false,
+    bridgePanelCollapsed: resolved.settings?.bridgePanelCollapsed === true,
     pendingCount,
     runningTasksCount,
     geminiWebRunning,
     geminiWebQueued,
+    recentEvents,
     runningTasksDetail: {
       t3: Number(serverRunningTasks.t3) || 0,
       orca: Number(serverRunningTasks.orca) || 0,
@@ -807,17 +858,23 @@ async function buildBridgeStatusSummaryForTab(tabId, tabUrl = '') {
   };
 }
 
+async function buildBridgeStatusSummaryForTab(tabId, tabUrl = '', preloadedSnapshot = null) {
+  const snapshot = preloadedSnapshot || await collectBridgeStatusSnapshot();
+  return buildBridgeStatusSummaryFromSnapshot(snapshot, tabId, tabUrl);
+}
+
 async function broadcastBridgeStatusToGeminiTabs() {
   try {
     const tabs = await queryAllGeminiTabs();
     if (tabs.length === 0) return;
-    for (const tab of tabs) {
-      const summary = await buildBridgeStatusSummaryForTab(tab.id, tab.url || '');
-      chrome.tabs.sendMessage(tab.id, {
+    const snapshot = await collectBridgeStatusSnapshot();
+    await Promise.all(tabs.map((tab) => {
+      const summary = buildBridgeStatusSummaryFromSnapshot(snapshot, tab.id, tab.url || '');
+      return chrome.tabs.sendMessage(tab.id, {
         type: 't3-bridge-status-update',
         summary
       }).catch(() => {});
-    }
+    }));
   } catch {
     // Best-effort UI sync.
   }
@@ -1066,7 +1123,7 @@ function ensurePatrolTimer(intervalMs = PATROL_INTERVAL_MS) {
 async function syncPatrolTimer(pendingList) {
   try {
     const list = Array.isArray(pendingList) ? pendingList : await getPendingCallbacks();
-    if (list.length === 0) {
+    if (list.length === 0 && pendingContinueGeminiTasks.size === 0) {
       clearPatrolTimer();
       return;
     }
@@ -1707,18 +1764,99 @@ async function waitForGeminiWorkerChatUrl(tabId, timeoutMs = 20000) {
   }
 }
 
-async function handleGeminiTaskDispatch(payload) {
+async function checkContinueChatTabBusy(tabId, settings = null) {
+  if (activeGeminiWorkerTasks.has(tabId)) {
+    return { busy: true, reason: '该会话标签页正在执行另一项反向派单任务' };
+  }
+  if (typeof requestBusyState === 'function') {
+    const busyState = await requestBusyState(tabId, settings);
+    if (busyState) {
+      if (!busyState.idleAllowed) {
+        return {
+          busy: true,
+          hasDraft: Boolean(busyState.hasDraft),
+          reason: busyState.hasDraft
+            ? '用户正在编辑草稿'
+            : ((busyState.reasons && busyState.reasons[0]) || '目标会话页正在忙碌')
+        };
+      }
+      return { busy: false, hasDraft: false, reason: '' };
+    }
+  }
+  try {
+    const status = await sendTabMessageWithTimeout(tabId, { type: 't3-gemini-status' }, 2500);
+    if (status?.ok) {
+      if (status.generating) return { busy: true, reason: 'Gemini 正在生成回复' };
+      if (status.hasDraft) return { busy: true, hasDraft: true, reason: '用户正在编辑草稿' };
+      if (status.busy) return { busy: true, reason: '目标会话页正在忙碌' };
+    }
+  } catch {
+    // Ignore probe errors; caller will proceed to send or retry.
+  }
+  return { busy: false, hasDraft: false, reason: '' };
+}
+
+function enqueueContinueGeminiTask(payload, reason = '') {
+  const taskId = String(payload?.taskId || '').trim();
+  if (!taskId) return;
+  const existing = pendingContinueGeminiTasks.get(taskId);
+  pendingContinueGeminiTasks.set(taskId, {
+    payload,
+    enqueuedAt: existing?.enqueuedAt || Date.now(),
+    attempts: (existing?.attempts || 0) + 1,
+    lastReason: String(reason || existing?.lastReason || '目标会话页正在忙碌')
+  });
+  if (typeof ensurePatrolTimer === 'function') {
+    ensurePatrolTimer(PATROL_INTERVAL_MS);
+  }
+}
+
+async function retryPendingContinueGeminiTasks() {
+  if (pendingContinueGeminiTasks.size === 0) return 0;
+  const entries = Array.from(pendingContinueGeminiTasks.entries());
+  let dispatchedCount = 0;
+  for (const [taskId, entry] of entries) {
+    const remoteTask = await fetchGeminiTaskById(taskId);
+    const terminalStatuses = new Set(['completed', 'failed', 'timed_out', 'cancelled']);
+    if (remoteTask && terminalStatuses.has(String(remoteTask.status || '').toLowerCase())) {
+      pendingContinueGeminiTasks.delete(taskId);
+      continue;
+    }
+    const res = await handleGeminiTaskDispatch(entry.payload, { isContinueRetry: true });
+    if (res?.ok && !res?.queued) {
+      pendingContinueGeminiTasks.delete(taskId);
+      dispatchedCount += 1;
+    }
+  }
+  if (pendingContinueGeminiTasks.size === 0 && typeof syncPatrolTimer === 'function') {
+    syncPatrolTimer().catch(() => {});
+  }
+  return dispatchedCount;
+}
+
+async function handleGeminiTaskDispatch(payload, options = {}) {
   const taskId = String(payload?.taskId || '').trim();
   const wrappedPrompt = String(payload?.wrappedPrompt || '').trim();
   const mode = String(payload?.mode || 'new_chat').trim().toLowerCase();
+  const targetChatUrl = normalizeChatUrl(payload?.targetChatUrl || '');
+  const targetChatId = extractChatId(targetChatUrl || payload?.targetChatId || '');
+  const isContinueRetry = options?.isContinueRetry === true;
   if (!taskId || !wrappedPrompt) return { ok: false, skipped: true, reason: 'invalid-payload' };
 
   if (inFlightGeminiTaskIds.has(taskId)) {
     return { ok: true, duplicate: true };
   }
-  const seenIds = await getSeenGeminiTaskIds();
-  if (seenIds.includes(taskId)) {
-    return { ok: true, duplicate: true };
+  if (!isContinueRetry) {
+    const seenIds = await getSeenGeminiTaskIds();
+    if (seenIds.includes(taskId)) {
+      return { ok: true, duplicate: true };
+    }
+  } else {
+    for (const activeEntry of activeGeminiWorkerTasks.values()) {
+      if (activeEntry?.taskId === taskId) {
+        return { ok: true, duplicate: true };
+      }
+    }
   }
 
   inFlightGeminiTaskIds.add(taskId);
@@ -1726,26 +1864,31 @@ async function handleGeminiTaskDispatch(payload) {
 
   let workerTabId = null;
   try {
-    const [tabs, storedWorkerTabId] = await Promise.all([
+    const [tabs, storedWorkerTabId, settings] = await Promise.all([
       chrome.tabs.query({}).catch(() => []),
-      getGeminiWorkerTabId()
+      getGeminiWorkerTabId(),
+      getSettings()
     ]);
     const decision = selectGeminiWorkerTabAction({
       mode,
+      targetChatUrl,
       tabs,
       storedWorkerTabId,
       activeWorkerTabIds: new Set(activeGeminiWorkerTasks.keys())
     });
 
+    const isContinueReuse = Boolean(decision.action === 'reuse' && decision.isTargetChatTab);
+
     if (decision.action === 'reuse' && decision.tabId) {
       workerTabId = decision.tabId;
       await chrome.tabs.update(workerTabId, {
         autoDiscardable: false,
-        ...(decision.needsNavigate ? { url: GEMINI_APP_URL } : {})
+        ...(decision.needsNavigate ? { url: decision.url || GEMINI_APP_URL } : {})
       }).catch(() => {});
     } else {
+      const targetUrl = decision.url || targetChatUrl || GEMINI_APP_URL;
       const created = await chrome.tabs.create({
-        url: GEMINI_APP_URL,
+        url: targetUrl,
         active: false
       });
       workerTabId = created?.id ?? null;
@@ -1757,15 +1900,20 @@ async function handleGeminiTaskDispatch(payload) {
         return { ok: false, reason: 'create-tab-failed' };
       }
       await chrome.tabs.update(workerTabId, { autoDiscardable: false }).catch(() => {});
-      if (mode === 'reuse_worker') {
+      if (mode === 'reuse_worker' && !targetChatUrl) {
         await setGeminiWorkerTabId(workerTabId);
       }
     }
 
     const ready = await waitForGeminiWorkerTabReady(workerTabId, 25000);
     if (!ready.ok) {
+      if (isContinueReuse) {
+        enqueueContinueGeminiTask(payload, ready.reason || '目标会话页暂未就绪');
+        return { ok: true, queued: true, action: 'queued-busy', taskId, tabId: workerTabId, reason: ready.reason || '目标会话页暂未就绪' };
+      }
       await postGeminiTaskAck(taskId, {
         status: 'failed',
+        workerTabId,
         error: ready.reason || 'Gemini 页面未就绪'
       });
       await appendDebugLog('gemini-task-dispatch-failed', { taskId, reason: ready.reason });
@@ -1774,11 +1922,33 @@ async function handleGeminiTaskDispatch(payload) {
       return { ok: false, reason: ready.reason };
     }
 
+    if (isContinueReuse) {
+      const busyCheck = await checkContinueChatTabBusy(workerTabId, settings);
+      if (busyCheck.busy) {
+        enqueueContinueGeminiTask(payload, busyCheck.reason);
+        await appendDebugLog('gemini-task-continue-queued-busy', {
+          taskId,
+          tabId: workerTabId,
+          targetChatId,
+          reason: busyCheck.reason
+        });
+        return {
+          ok: true,
+          queued: true,
+          action: 'queued-busy',
+          taskId,
+          tabId: workerTabId,
+          reason: busyCheck.reason
+        };
+      }
+    }
+
     const dispatchMessage = {
       type: 't3-gemini-reverse-dispatch',
       taskId,
       wrappedPrompt,
-      mode
+      mode,
+      targetChatUrl: targetChatUrl || ''
     };
     const sendReverseDispatchOnce = async () => {
       try {
@@ -1794,7 +1964,7 @@ async function handleGeminiTaskDispatch(payload) {
     };
 
     let sendRes = await sendReverseDispatchOnce();
-    if ((!sendRes?.ok || sendRes.action !== 'sent') && sendRes?.retryable === true) {
+    if ((!sendRes?.ok || sendRes.action !== 'sent') && sendRes?.retryable === true && !isContinueReuse) {
       await appendDebugLog('gemini-task-send-retry', {
         taskId,
         reason: sendRes?.reason || '',
@@ -1805,9 +1975,30 @@ async function handleGeminiTaskDispatch(payload) {
     }
 
     if (!sendRes?.ok || sendRes.action !== 'sent') {
+      const busyActions = new Set(['rejected-draft', 'busy-generating', 'queued', 'url_mismatch']);
+      if (isContinueReuse && busyActions.has(sendRes?.action)) {
+        const queueReason = sendRes?.reason || '目标会话页忙碌，已排队等待空闲';
+        enqueueContinueGeminiTask(payload, queueReason);
+        await appendDebugLog('gemini-task-continue-deferred', {
+          taskId,
+          tabId: workerTabId,
+          action: sendRes?.action,
+          reason: queueReason
+        });
+        return {
+          ok: true,
+          queued: true,
+          action: 'queued-busy',
+          taskId,
+          tabId: workerTabId,
+          reason: queueReason
+        };
+      }
+
       const errReason = sendRes?.reason || `自动填词发送失败（action=${sendRes?.action || 'none'}）`;
       await postGeminiTaskAck(taskId, {
         status: 'failed',
+        workerTabId,
         error: errReason
       });
       await appendDebugLog('gemini-task-send-failed', {
@@ -1820,19 +2011,22 @@ async function handleGeminiTaskDispatch(payload) {
       return { ok: false, reason: errReason };
     }
 
-    const initialChat = extractAckChatInfo(sendRes.url || '');
+    pendingContinueGeminiTasks.delete(taskId);
+    const initialChat = extractAckChatInfo(sendRes.url || targetChatUrl || '');
     const workerEntry = {
       taskId,
       mode,
       startedAt: Date.now(),
-      ackedChatId: initialChat.chatId || '',
-      ackedChatUrl: initialChat.chatUrl || ''
+      ackedChatId: initialChat.chatId || targetChatId || '',
+      ackedChatUrl: initialChat.chatUrl || targetChatUrl || ''
     };
     activeGeminiWorkerTasks.set(workerTabId, workerEntry);
 
     const chatInfo = initialChat.chatId
       ? initialChat
-      : await waitForGeminiWorkerChatUrl(workerTabId, 20000);
+      : (targetChatId && targetChatUrl
+          ? { chatId: targetChatId, chatUrl: targetChatUrl }
+          : await waitForGeminiWorkerChatUrl(workerTabId, 20000));
     if (chatInfo.chatId) {
       workerEntry.ackedChatId = chatInfo.chatId;
       workerEntry.ackedChatUrl = chatInfo.chatUrl;
@@ -1840,6 +2034,7 @@ async function handleGeminiTaskDispatch(payload) {
 
     await postGeminiTaskAck(taskId, {
       status: 'running',
+      workerTabId,
       chatId: chatInfo.chatId || '',
       chatUrl: chatInfo.chatUrl || ''
     });
@@ -1854,7 +2049,7 @@ async function handleGeminiTaskDispatch(payload) {
     return { ok: true, taskId, tabId: workerTabId, chatId: chatInfo.chatId || '' };
   } catch (err) {
     const errMsg = err?.message || String(err);
-    await postGeminiTaskAck(taskId, { status: 'failed', error: errMsg });
+    await postGeminiTaskAck(taskId, { status: 'failed', workerTabId, error: errMsg });
     return { ok: false, reason: errMsg };
   } finally {
     inFlightGeminiTaskIds.delete(taskId);
@@ -1866,6 +2061,31 @@ async function handleGeminiTaskDomIdle({ taskId, text = '', chatUrl = '' } = {},
   if (!cleanTaskId) return { ok: false, reason: 'missing-taskId' };
   const terminalStatuses = new Set(['completed', 'failed', 'timed_out', 'cancelled']);
   try {
+    // Reject cross-talk if activeGeminiWorkerTasks knows a different task or tab.
+    if (tabId !== null && activeGeminiWorkerTasks.has(tabId)) {
+      const tabWorker = activeGeminiWorkerTasks.get(tabId);
+      if (tabWorker && tabWorker.taskId !== cleanTaskId) {
+        await appendDebugLog('gemini-task-dom-fallback-rejected', {
+          taskId: cleanTaskId,
+          tabId,
+          reason: 'tab-bound-to-other-task',
+          activeTaskId: tabWorker.taskId
+        });
+        return { ok: false, rejected: true, reason: 'tab-bound-to-other-task' };
+      }
+    }
+    for (const [otherTabId, worker] of activeGeminiWorkerTasks.entries()) {
+      if (worker?.taskId === cleanTaskId && tabId !== null && Number(otherTabId) !== Number(tabId)) {
+        await appendDebugLog('gemini-task-dom-fallback-rejected', {
+          taskId: cleanTaskId,
+          tabId,
+          expectedTabId: otherTabId,
+          reason: 'workerTabId-mismatch'
+        });
+        return { ok: false, rejected: true, reason: 'workerTabId-mismatch' };
+      }
+    }
+
     const task = await fetchGeminiTaskById(cleanTaskId);
     if (!task || terminalStatuses.has(String(task.status || '').toLowerCase())) {
       if (tabId !== null && activeGeminiWorkerTasks.get(tabId)?.taskId === cleanTaskId) {
@@ -1875,17 +2095,54 @@ async function handleGeminiTaskDomIdle({ taskId, text = '', chatUrl = '' } = {},
       await broadcastBridgeStatusToGeminiTabs();
       return { ok: true, skipped: true, status: task?.status || 'missing' };
     }
+
+    if (
+      task.workerTabId !== null
+      && task.workerTabId !== undefined
+      && (tabId === null || Number(task.workerTabId) !== Number(tabId))
+    ) {
+      await appendDebugLog('gemini-task-dom-fallback-rejected', {
+        taskId: cleanTaskId,
+        tabId,
+        expectedTabId: task.workerTabId,
+        reason: 'workerTabId-mismatch'
+      });
+      return { ok: false, rejected: true, reason: 'workerTabId-mismatch' };
+    }
+
     const info = extractAckChatInfo(chatUrl || '');
+    const expectedChatId = task.chatId || task.targetChatId || activeGeminiWorkerTasks.get(tabId)?.ackedChatId || '';
+    if (expectedChatId && (!info.chatId || info.chatId !== expectedChatId)) {
+      await appendDebugLog('gemini-task-dom-fallback-rejected', {
+        taskId: cleanTaskId,
+        tabId,
+        expectedChatId,
+        incomingChatId: info.chatId || ''
+      });
+      return { ok: false, rejected: true, reason: 'chatId-mismatch' };
+    }
+
     const res = await postGeminiTaskFallbackComplete(cleanTaskId, {
       text: String(text || '').trim(),
+      workerTabId: tabId,
       chatId: info.chatId || '',
       chatUrl: info.chatUrl || ''
     });
+    if (res?.rejected) {
+      await appendDebugLog('gemini-task-dom-fallback-rejected', {
+        taskId: cleanTaskId,
+        tabId,
+        reason: res.reason || 'server-rejected'
+      });
+      return { ok: false, rejected: true, reason: res.reason || 'server-rejected' };
+    }
     if (tabId !== null && activeGeminiWorkerTasks.get(tabId)?.taskId === cleanTaskId) {
       activeGeminiWorkerTasks.delete(tabId);
     }
     await appendDebugLog('gemini-task-dom-fallback', {
       taskId: cleanTaskId,
+      tabId,
+      chatId: info.chatId || '',
       duplicate: Boolean(res?.duplicate),
       textLen: String(text || '').length
     });
@@ -2374,6 +2631,9 @@ async function patrolPendingCallbacks() {
 }
 
 async function patrolPendingCallbacksInner() {
+  if (pendingContinueGeminiTasks.size > 0) {
+    await retryPendingContinueGeminiTasks();
+  }
   const pending = await getPendingCallbacks();
   const settings = await getSettings();
   const intervalMs = settings.busyGuardSettings?.patrolIntervalMs || PATROL_INTERVAL_MS;
@@ -2384,7 +2644,11 @@ async function patrolPendingCallbacksInner() {
     ...patch
   });
   if (pending.length === 0) {
-    clearPatrolTimer();
+    if (pendingContinueGeminiTasks.size === 0) {
+      clearPatrolTimer();
+    } else {
+      ensurePatrolTimer(intervalMs);
+    }
     await updateBadge([]);
     let previous = {};
     try {
@@ -2770,6 +3034,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (isServerPing) {
         await fetchServerBridgeStatus();
         await broadcastBridgeStatusToGeminiTabs();
+      }
+      if (pendingContinueGeminiTasks.size > 0) {
+        await retryPendingContinueGeminiTasks();
       }
       const pending = await getPendingCallbacks();
       if (Array.isArray(pending) && pending.length > 0) {
@@ -3257,6 +3524,33 @@ async function handleTabUrlSubmitCompletion(tabId, prevUrl, nextUrl, title = '')
   });
 }
 
+function syncActiveGeminiWorkerTabUrl(tabId, resolvedUrl) {
+  if (!resolvedUrl || typeof activeGeminiWorkerTasks === 'undefined' || !activeGeminiWorkerTasks.has(tabId)) {
+    return;
+  }
+  const worker = activeGeminiWorkerTasks.get(tabId);
+  const info = extractAckChatInfo(resolvedUrl);
+  if (!worker || !info.chatId) return;
+  if (!worker.ackedChatId) {
+    worker.ackedChatId = info.chatId;
+    worker.ackedChatUrl = info.chatUrl;
+    postGeminiTaskAck(worker.taskId, {
+      status: 'running',
+      workerTabId: tabId,
+      chatId: info.chatId,
+      chatUrl: info.chatUrl
+    }).catch(() => {});
+  } else if (info.chatId !== worker.ackedChatId) {
+    activeGeminiWorkerTasks.delete(tabId);
+    appendDebugLog('gemini-task-tab-navigated-away', {
+      taskId: worker.taskId,
+      tabId,
+      boundChatId: worker.ackedChatId,
+      newChatId: info.chatId
+    }).catch(() => {});
+  }
+}
+
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (!changeInfo.url && !changeInfo.title && changeInfo.status !== 'complete') return;
   const candidateUrl = changeInfo.url || tab?.url || '';
@@ -3272,19 +3566,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     }
     const resolvedUrl = changeInfo.url || liveTab?.url || '';
     if (resolvedUrl) lastKnownUrlByTab.set(tabId, resolvedUrl);
-    if (resolvedUrl && typeof activeGeminiWorkerTasks !== 'undefined' && activeGeminiWorkerTasks.has(tabId)) {
-      const worker = activeGeminiWorkerTasks.get(tabId);
-      const info = extractAckChatInfo(resolvedUrl);
-      if (worker && info.chatId && info.chatId !== worker.ackedChatId) {
-        worker.ackedChatId = info.chatId;
-        worker.ackedChatUrl = info.chatUrl;
-        postGeminiTaskAck(worker.taskId, {
-          status: 'running',
-          chatId: info.chatId,
-          chatUrl: info.chatUrl
-        }).catch(() => {});
-      }
-    }
+    if (typeof syncActiveGeminiWorkerTabUrl === 'function') syncActiveGeminiWorkerTabUrl(tabId, resolvedUrl);
     if (resolvedUrl && isGeminiUrl(resolvedUrl) && extractChatId(resolvedUrl)) {
       await handleTabUrlSubmitCompletion(tabId, prevUrl, resolvedUrl, changeInfo.title || liveTab?.title || '');
       const isActiveFocused = await isTabFocusedActive(liveTab);
@@ -3303,6 +3585,9 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       await deliverMatchingPendingForCurrentUrl('tab-url-return');
     } else if (changeInfo.status === 'complete') {
       await deliverDueOnTargetPending('tab-complete');
+      if (pendingContinueGeminiTasks.size > 0) {
+        await retryPendingContinueGeminiTasks();
+      }
     }
   });
 });

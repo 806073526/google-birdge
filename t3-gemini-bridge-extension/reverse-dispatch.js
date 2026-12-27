@@ -58,6 +58,7 @@ export function filterUnseenDispatchedTasks(tasks, { seenTaskIds = [], inFlightT
 
 export function selectGeminiWorkerTabAction({
   mode = 'new_chat',
+  targetChatUrl = '',
   tabs = [],
   storedWorkerTabId = null,
   activeWorkerTabIds = new Set()
@@ -66,9 +67,46 @@ export function selectGeminiWorkerTabAction({
   const busySet = activeWorkerTabIds && typeof activeWorkerTabIds.has === 'function'
     ? activeWorkerTabIds
     : new Set(Array.isArray(activeWorkerTabIds) ? activeWorkerTabIds : []);
+  const normalizedTargetUrl = normalizeChatUrl(targetChatUrl || '');
+  const targetChatId = extractChatId(normalizedTargetUrl || targetChatUrl || '');
+  const safeTabs = Array.isArray(tabs) ? tabs : [];
+
+  if (targetChatId && normalizedTargetUrl) {
+    const matchingTabs = safeTabs.filter((tab) => {
+      if (!tab || isGeminiLoginRedirectUrl(tab.url)) return false;
+      const tabChatUrl = normalizeChatUrl(tab.url || '');
+      const tabChatId = extractChatId(tabChatUrl || tab.url || '');
+      return Boolean(tabChatId && tabChatId === targetChatId);
+    });
+    if (matchingTabs.length > 0) {
+      const existing = matchingTabs.find((tab) => !busySet.has(Number(tab.id)) && tab.active)
+        || matchingTabs.find((tab) => !busySet.has(Number(tab.id)))
+        || matchingTabs[0];
+      return {
+        action: 'reuse',
+        tabId: existing.id,
+        needsNavigate: false,
+        url: normalizedTargetUrl,
+        targetChatId,
+        targetChatUrl: normalizedTargetUrl,
+        isTargetChatTab: true,
+        workerBusy: busySet.has(Number(existing.id))
+      };
+    }
+    return {
+      action: 'create',
+      tabId: null,
+      active: false,
+      autoDiscardable: false,
+      url: normalizedTargetUrl,
+      targetChatId,
+      targetChatUrl: normalizedTargetUrl,
+      isTargetChatTab: false
+    };
+  }
 
   if (cleanMode === 'reuse_worker' && storedWorkerTabId) {
-    const existing = (Array.isArray(tabs) ? tabs : []).find((tab) => (
+    const existing = safeTabs.find((tab) => (
       tab
       && Number(tab.id) === Number(storedWorkerTabId)
       && !busySet.has(Number(tab.id))
